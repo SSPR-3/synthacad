@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 from .assembly_schema import resolve_coupled_assembly
 from .bim_foundation import generate_bim_house_ifc, validate_bim_ifc
 from .blender_studio import render_turntable_studio
+from .civil_planner import build_civil_floorplan_assembly, parse_civil_prompt
 from .export_bundle import build_industry_export_bundle
 from .fea_engine import run_part_fea
 from .macro_conversational import parse_macro_diff_deterministic
@@ -20,9 +21,94 @@ from .simp_lightweight import simp_lightweight_part
 from .vlm_critic import check_ollama_health, critique_viewport_images
 
 
-def classify_design_intent(prompt: str) -> Dict[str, Any]:
-    """Deterministic prompt intent router across macro-objects, 12 catalog assemblies, and arbitrary composer."""
+def classify_design_intent(prompt: str, domain_hint: str = "auto") -> Dict[str, Any]:
+    """Multi-domain prompt intent router across Mechanical, Civil (unstacked/stacked), and Aeronautical."""
     p = prompt.lower().strip()
+    hint = (domain_hint or "auto").lower().strip()
+
+    # Explicit Civil Floorplan (built-up area / rooms / separate unstacked floors)
+    civil_room_kw = [
+        "sqft", "sq.ft", "sq ft", "sqm", "m2", "bhk", "bedroom", "washroom",
+        "bathroom", "kitchen", "living room", "dining", "unstacked", "not stacked",
+        "separate floor", "side by side", "floor plan", "apartment"
+    ]
+    if hint == "civil" or any(k in p for k in civil_room_kw):
+        return {"route": "civil_floorplan", "target_id": "civil_floorplan", "drivers": parse_civil_prompt(prompt)}
+
+    # Aeronautical & Aerospace (physics-coupled)
+    if any(k in p for k in ["uav", "airplane", "aircraft", "fixed wing", "fixed-wing", "glider", "plane"]):
+        drivers_uav: Dict[str, Any] = {}
+        m_naca = re.search(r"naca\s*(\d{4})", p)
+        m_spd = re.search(r"(\d+(?:\.\d+)?)\s*(?:m/s|ms)\b", p)
+        m_aoa = re.search(r"(\d+(?:\.\d+)?)\s*(?:deg|°)?\s*(?:aoa|angle of attack)", p)
+        if m_naca:
+            drivers_uav["naca_code"] = m_naca.group(1)
+        if m_spd:
+            drivers_uav["airspeed_ms"] = float(m_spd.group(1))
+        if m_aoa:
+            drivers_uav["aoa_deg"] = float(m_aoa.group(1))
+        return {"route": "catalog", "target_id": "fixed_wing_uav", "drivers": drivers_uav}
+
+    if any(k in p for k in ["rocket", "missile", "launch vehicle", "sounding rocket", "spacecraft"]):
+        drivers_rkt: Dict[str, Any] = {}
+        m_fins = re.search(r"(\d+)\s*[- ]?fins?", p)
+        m_dia = re.search(r"(\d+(?:\.\d+)?)\s*mm\s*(?:dia|diameter|body)", p)
+        if m_fins:
+            drivers_rkt["fin_count"] = max(3, min(6, int(m_fins.group(1))))
+        if m_dia:
+            drivers_rkt["body_diameter_mm"] = float(m_dia.group(1))
+        return {"route": "catalog", "target_id": "aerospace_rocket", "drivers": drivers_rkt}
+
+    if any(k in p for k in ["wing", "airfoil", "naca"]) and not any(k in p for k in ["car", "spoiler"]):
+        if "rib" in p or "spar" in p:
+            return {"route": "catalog", "target_id": "wing_rib_spar_box", "drivers": {}}
+        drivers_wing: Dict[str, Any] = {}
+        m_naca = re.search(r"naca\s*(\d{4})", p)
+        m_span = re.search(r"(\d+(?:\.\d+)?)\s*mm\s*(?:span|wingspan)", p)
+        m_aoa = re.search(r"(\d+(?:\.\d+)?)\s*(?:deg|°)?\s*(?:aoa|angle of attack)", p)
+        if m_naca:
+            drivers_wing["naca_code"] = m_naca.group(1)
+        if m_span:
+            drivers_wing["wingspan_mm"] = float(m_span.group(1))
+        if m_aoa:
+            drivers_wing["aoa_deg"] = float(m_aoa.group(1))
+        return {"route": "catalog", "target_id": "naca_wing_assembly", "drivers": drivers_wing}
+
+    # Mechanical Rover, Motor, Screw
+    if any(k in p for k in ["rover", "mars rover", "ugv", "rocker bogie", "rocker-bogie", "6wd", "4wd"]):
+        drivers_rov: Dict[str, Any] = {}
+        if "4wd" in p or "4-wheel" in p or "4 wheel" in p:
+            drivers_rov["wheel_count"] = 4
+        elif "6wd" in p or "6-wheel" in p or "6 wheel" in p:
+            drivers_rov["wheel_count"] = 6
+        m_wd = re.search(r"(\d+(?:\.\d+)?)\s*mm\s*wheel", p)
+        if m_wd:
+            drivers_rov["wheel_diameter_mm"] = float(m_wd.group(1))
+        if "no mast" in p or "without mast" in p:
+            drivers_rov["has_mast"] = False
+        return {"route": "catalog", "target_id": "planetary_rover", "drivers": drivers_rov}
+
+    if any(k in p for k in ["motor", "bldc", "stepper", "servo", "stator"]):
+        drivers_mot: Dict[str, Any] = {}
+        m_fd = re.search(r"(\d+(?:\.\d+)?)\s*mm\s*(?:frame|od|diameter)", p)
+        m_sd = re.search(r"(\d+(?:\.\d+)?)\s*mm\s*shaft", p)
+        if m_fd:
+            drivers_mot["frame_diameter_mm"] = float(m_fd.group(1))
+        if m_sd:
+            drivers_mot["shaft_diameter_mm"] = float(m_sd.group(1))
+        return {"route": "catalog", "target_id": "electric_motor", "drivers": drivers_mot}
+
+    if any(k in p for k in ["screw", "hex bolt", "socket cap", "fastener", "m4", "m5", "m6", "m8", "m10", "m12", "m16"]) and not any(k in p for k in ["flange", "coupling", "bone"]):
+        drivers_scr: Dict[str, Any] = {}
+        m_sz = re.search(r"\bm(\d+)\b", p)
+        m_len = re.search(r"x\s*(\d+(?:\.\d+)?)", p)
+        if m_sz:
+            drivers_scr["nominal_size_mm"] = float(m_sz.group(1))
+        if m_len:
+            drivers_scr["screw_length_mm"] = float(m_len.group(1))
+        return {"route": "catalog", "target_id": "parametric_screw", "drivers": drivers_scr}
+
+    # Existing Macro-Objects (House/Car/Bike conversational morphing)
     if any(k in p for k in ["house", "home", "building", "villa", "story", "storey", "gable", "car", "coupe", "sedan", "suv", "bike", "motorcycle"]):
         parsed = parse_macro_diff_deterministic(prompt)
         return {"route": "macro", "target_id": parsed["macro_id"], "drivers": parsed["driver_patches"]}
@@ -32,12 +118,12 @@ def classify_design_intent(prompt: str) -> Dict[str, Any]:
         (["piston", "crank", "slider", "engine cylinder"], "piston_crank_slider"),
         (["truss", "bridge", "warren"], "warren_truss_bridge"),
         (["rcc", "column", "beam", "footing"], "rcc_column_beam_frame"),
-        (["ducted", "fan", "propulsor", "rotor", "uav", "drone"], "ducted_fan_propulsor"),
+        (["ducted", "fan", "propulsor", "rotor", "turbofan", "propeller", "drone"], "ducted_fan_propulsor"),
         (["wing", "airfoil", "spar", "rib"], "wing_rib_spar_box"),
         (["robot", "robotic arm", "3-dof", "6-dof", "manipulator"], "robotic_arm_3dof"),
         (["pillow", "bearing block"], "bearing_pillow_block"),
         (["heatsink", "heat sink", "thermal", "cooling fin", "skived"], "skived_cpu_heatsink"),
-        (["enclosure", "pcb", "chassis", "electronics box"], "enclosure_pcb_chassis"),
+        (["enclosure", "pcb", "electronics box"], "enclosure_pcb_chassis"),
         (["bone plate", "orthopedic", "cortical", "implant"], "orthopedic_bone_plate"),
         (["flange", "coupling", "shaft", "bore"], "flanged_shaft_coupling"),
     ]
@@ -58,6 +144,9 @@ def classify_design_intent(prompt: str) -> Dict[str, Any]:
                 if m_bolts:
                     drivers["bolt_count"] = max(2, min(16, int(m_bolts.group(1))))
             return {"route": "catalog", "target_id": asm_id, "drivers": drivers}
+
+    if hint == "aeronautical":
+        return {"route": "catalog", "target_id": "fixed_wing_uav", "drivers": {}}
 
     return {"route": "arbitrary", "target_id": "arbitrary_composer", "drivers": {}}
 
@@ -80,7 +169,9 @@ async def run_closed_loop_pipeline(
     iteration_log: List[Dict[str, Any]] = []
 
     async def _build_once(cur_drivers: Dict[str, Any]):
-        if route == "macro":
+        if route == "civil_floorplan":
+            spec_obj = build_civil_floorplan_assembly(drivers=cur_drivers)
+        elif route == "macro":
             spec_obj = resolve_macro_object(target_id, drivers=cur_drivers)
         elif route == "catalog":
             spec_obj = resolve_coupled_assembly(target_id, drivers=cur_drivers)
@@ -135,11 +226,16 @@ async def run_closed_loop_pipeline(
     primary_mat = spec.parts[0].material if spec.parts else "Aluminum 6061-T6"
 
     bim_info = None
-    if spec.assembly_id == "macro_house":
+    if spec.assembly_id in {"macro_house", "civil_floorplan"}:
         gen_bim = generate_bim_house_ifc(
-            stories=int(spec.master_drivers.get("stories", 2)),
+            stories=int(spec.master_drivers.get("floors", spec.master_drivers.get("stories", 2))),
+            width_m=float(spec.master_drivers.get("width_m", 8.0)),
+            depth_m=float(spec.master_drivers.get("depth_m", 6.0)),
+            floor_height_m=float(spec.master_drivers.get("floor_height_m", 3.0)),
             front_door=bool(spec.master_drivers.get("front_door", True)),
             back_door=bool(spec.master_drivers.get("back_door", True)),
+            rooms=spec.master_drivers.get("room_schedule"),
+            stacked=bool(spec.master_drivers.get("stacked", spec.assembly_id == "macro_house")),
         )
         bim_info = {"bim": gen_bim, "validation": validate_bim_ifc(Path(gen_bim["ifc_path"]))}
 
@@ -168,15 +264,17 @@ async def run_closed_loop_pipeline(
     active_mass_g = float(ocp.get("total_mass_g", 0.0))
     active_fos = None
 
-    if run_fea and spec.assembly_id != "macro_house" and primary_step.exists():
+    if run_fea and spec.assembly_id not in {"macro_house", "civil_floorplan"} and primary_step.exists():
         mode = "thermal" if target_id == "skived_cpu_heatsink" else "structural"
         load_case = "compression_z" if target_id == "flanged_shaft_coupling" else "cantilever_z"
+        aero_phys = spec.master_drivers.get("aero_physics") if isinstance(spec.master_drivers, dict) else None
+        effective_force = float(aero_phys.get("fea_coupled_force_n", force_n)) if isinstance(aero_phys, dict) else force_n
         fea_raw = run_part_fea(
             primary_step,
             material_name=primary_mat,
             mode=mode,
             load_case=load_case,
-            force_n=force_n,
+            force_n=effective_force,
             mesh_density="coarse",
             export_inp=True,
         )

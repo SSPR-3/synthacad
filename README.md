@@ -20,9 +20,10 @@ SynthaCAD v4.5 is a local-first, deterministic CAD/CAE/CAM engineering engine wi
 ## Repository Layout
 
 - `app.py` — FastAPI server (`127.0.0.1:8000`) serving the main workbench, `?ui=fusion` compact sidebar mode, REST APIs, and Fusion TCP client.
-- `synthacad/` — Modular CAD/CAE/CAM/BIM/VLM Python engines (`config.py`, `catalog.py`, `assembly_schema.py`, `ocp_validator.py`, `fea_engine.py`, `simp_lightweight.py`, `cam_engine.py`, `export_bundle.py`, `bim_foundation.py`, `macro_objects.py`, `macro_conversational.py`, `primitive_composer.py`, `blender_studio.py`, `agent_orchestrator.py`, `vlm_critic.py`, `benchmark_suite.py`, `ip_publication.py`).
+- `synthacad/` — Modular CAD/CAE/CAM/BIM/VLM Python engines (`config.py`, `catalog.py`, `assembly_schema.py`, `ocp_validator.py`, `aero_physics.py`, `civil_planner.py`, `fea_engine.py`, `simp_lightweight.py`, `cam_engine.py`, `export_bundle.py`, `bim_foundation.py`, `macro_objects.py`, `macro_conversational.py`, `primitive_composer.py`, `blender_studio.py`, `agent_orchestrator.py`, `vlm_critic.py`, `benchmark_suite.py`, `ip_publication.py`).
 - `add_this_as_plugin_in_fusion360/` — Native Autodesk Fusion 360 Add-In (`FusionAIAssistant.py`, `FusionAIAssistant.manifest`, `sidebar.html`) providing the right-docked Chromium sidebar and `127.0.0.1:9876` TCP listener.
-- `tests/` — Automated verification suite (`test_month1.py` through `test_month56.py`, `test_fusion_showcase.py`).
+- `tests/` — Automated verification suite (`test_month1.py` through `test_month56.py`, `test_fusion_showcase.py`, `test_prompt_to_cad_domains.py`).
+- `HOW_TO_RUN.md` / `CHANGES_REPORT.md` / `FINAL_REVIEW_REPORT.md` — Step-by-step setup guide, change log, and engineering review audit.
 
 ## Quickstart
 

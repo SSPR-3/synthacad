@@ -26,13 +26,14 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from synthacad.agent_orchestrator import run_closed_loop_pipeline
+from synthacad.agent_orchestrator import classify_design_intent, run_closed_loop_pipeline
 from synthacad.assembly_schema import resolve_coupled_assembly
 from synthacad.benchmark_suite import run_200_part_benchmark
 from synthacad.bim_foundation import generate_bim_house_ifc, validate_bim_ifc
 from synthacad.blender_studio import detect_blender_and_mcp, render_turntable_studio
 from synthacad.cam_engine import detect_external_slicers, extract_gcode_toolpath_segments
 from synthacad.catalog import list_catalog_metadata
+from synthacad.civil_planner import build_civil_floorplan_assembly, parse_civil_prompt
 from synthacad.config import (
     DEFAULT_TEXT_MODEL,
     DEFAULT_VLM_MODEL,
@@ -1466,6 +1467,43 @@ class FusionActionRequest(BaseModel):
     params: Dict[str, Any] = Field(default_factory=dict)
 
 
+class PromptToCadRequest(BaseModel):
+    prompt: str
+    domain: str = "auto"  # auto | mechanical | civil | aeronautical
+    stacked: Optional[bool] = None
+    drivers: Dict[str, Any] = Field(default_factory=dict)
+    run_fea: bool = False
+    send_socket: bool = True
+    export_files: bool = True
+    include_preview_mesh: bool = True
+
+
+class CivilBuildRequest(BaseModel):
+    prompt: str = ""
+    built_up_sqft: Optional[float] = None
+    floors: Optional[int] = None
+    bedrooms: Optional[int] = None
+    washrooms: Optional[int] = None
+    balcony: Optional[bool] = None
+    stacked: bool = False
+    wall_height_mm: Optional[float] = None
+    floor_gap_mm: Optional[float] = None
+    drivers: Dict[str, Any] = Field(default_factory=dict)
+    export_ifc: bool = True
+    send_socket: bool = True
+    export_files: bool = True
+    include_preview_mesh: bool = True
+
+
+class AeroAnalyzeRequest(BaseModel):
+    model_id: str = "fixed_wing_uav"
+    drivers: Dict[str, Any] = Field(default_factory=dict)
+    run_fea: bool = False
+    send_socket: bool = True
+    export_files: bool = True
+    include_preview_mesh: bool = True
+
+
 @app.get("/api/ollama-status")
 async def api_ollama_status():
     """Dynamically probes active Ollama instance (:11435 / :11434) and installed models."""
@@ -1485,9 +1523,9 @@ async def api_ollama_status():
 
 
 @app.get("/api/assembly/catalog")
-async def api_assembly_catalog():
-    """Return metadata and driver schemas for all 12 department assemblies."""
-    items = list_catalog_metadata()
+async def api_assembly_catalog(include_extended: bool = False):
+    """Return metadata and driver schemas for department assemblies (12 core by default, +6 domain assemblies when requested)."""
+    items = list_catalog_metadata(include_extended=include_extended)
     departments = sorted({item["department"] for item in items})
     return JSONResponse({"count": len(items), "departments": departments, "assemblies": items})
 
@@ -1819,6 +1857,217 @@ async def api_pipeline_autoloop(req: AutoLoopRequest):
         max_repairs=req.max_repairs,
     )
     return JSONResponse(res)
+
+
+def _execute_civil_build(
+    drivers: Dict[str, Any],
+    *,
+    export_ifc: bool = True,
+    send_socket: bool = True,
+    export_files: bool = True,
+    include_preview_mesh: bool = True,
+) -> Dict[str, Any]:
+    """Shared helper to build a parametric civil floorplan assembly, validate B-Rep + IFC4, and stream to Fusion 360."""
+    spec = build_civil_floorplan_assembly(drivers=drivers)
+    ocp_report = validate_and_export_assembly(
+        spec,
+        export_files=export_files,
+        check_clashes=True,
+        include_preview_mesh=include_preview_mesh,
+    )
+    asm_payload = spec.model_dump()
+    civil_plan = dict(spec.master_drivers or {})
+    is_stacked = bool(civil_plan.get("stacked", drivers.get("stacked", False)))
+
+    bim = None
+    bim_validation = None
+    if export_ifc:
+        try:
+            bim = generate_bim_house_ifc(
+                stories=int(civil_plan.get("floors", 2)),
+                width_m=float(civil_plan.get("width_m", 9.0)),
+                depth_m=float(civil_plan.get("depth_m", 9.0)),
+                floor_height_m=float(civil_plan.get("floor_height_m", 3.0)),
+                front_door=True,
+                back_door=True,
+                windows_per_side=2,
+                door_width_mm=950.0,
+                rooms=civil_plan.get("room_schedule"),
+                stacked=is_stacked,
+            )
+            bim_validation = validate_bim_ifc(Path(bim["ifc_path"]), min_door_width_mm=900.0)
+        except Exception as exc:
+            bim_validation = {"valid": False, "error": str(exc)}
+
+    socket_status = None
+    if ocp_report["valid"] and send_socket:
+        socket_status = transmit_json_to_fusion_socket(asm_payload, timeout=15.0)
+
+    return {
+        "success": bool(ocp_report["valid"]),
+        "domain": "civil",
+        "assembly_id": spec.assembly_id,
+        "stacked": is_stacked,
+        "civil_plan": civil_plan,
+        "assembly": asm_payload,
+        "ocp_validation": ocp_report,
+        "bim": bim,
+        "bim_validation": bim_validation,
+        "socket_status": socket_status,
+    }
+
+
+@app.post("/api/civil/build")
+async def api_civil_build(req: CivilBuildRequest):
+    """Build multi-floor civil residential 3D layout (separate floors on Z=0 by default, or stacked when stacked=True)."""
+    drivers = parse_civil_prompt(req.prompt, req.drivers or None)
+    if req.built_up_sqft is not None:
+        drivers["total_built_up_area_sqft"] = float(req.built_up_sqft)
+    if req.floors is not None:
+        drivers["floors"] = int(req.floors)
+    if req.bedrooms is not None:
+        drivers["bedrooms"] = int(req.bedrooms)
+    if req.washrooms is not None:
+        drivers["washrooms"] = int(req.washrooms)
+    if req.balcony is not None:
+        drivers["balcony"] = bool(req.balcony)
+    if req.wall_height_mm is not None:
+        drivers["floor_height_m"] = float(req.wall_height_mm) / 1000.0
+    drivers["stacked"] = bool(req.stacked)
+
+    result = _execute_civil_build(
+        drivers,
+        export_ifc=req.export_ifc,
+        send_socket=req.send_socket,
+        export_files=req.export_files,
+        include_preview_mesh=req.include_preview_mesh,
+    )
+    return JSONResponse(result)
+
+
+def _execute_assembly_pipeline(
+    spec: Any,
+    *,
+    domain: str,
+    run_fea: bool = False,
+    send_socket: bool = True,
+    export_files: bool = True,
+    include_preview_mesh: bool = True,
+) -> Dict[str, Any]:
+    """Validate an assembly in OpenCASCADE, optionally run coupled FEA, and stream to Fusion 360."""
+    ocp_report = validate_and_export_assembly(
+        spec,
+        export_files=export_files,
+        check_clashes=True,
+        include_preview_mesh=include_preview_mesh,
+    )
+    asm_payload = spec.model_dump()
+    aero_physics = (spec.master_drivers or {}).get("aero_physics")
+
+    fea = None
+    if run_fea and ocp_report["valid"] and ocp_report.get("parts"):
+        p0 = ocp_report["parts"][0]
+        if p0.get("step_path"):
+            load_n = float((aero_physics or {}).get("fea_coupled_force_n") or 1200.0)
+            fea_raw = run_part_fea(
+                step_path=Path(p0["step_path"]),
+                material_name=(spec.parts[0].material if spec.parts else "Aluminum 6061-T6"),
+                mode="structural",
+                load_case="cantilever_z",
+                force_n=load_n,
+                mesh_density="coarse",
+                export_inp=False,
+            )
+            fea = {k: v for k, v in fea_raw.items() if k != "_raw_solution"}
+
+    socket_status = None
+    if ocp_report["valid"] and send_socket:
+        socket_status = transmit_json_to_fusion_socket(asm_payload, timeout=15.0)
+
+    return {
+        "success": bool(ocp_report["valid"]),
+        "domain": domain,
+        "assembly_id": spec.assembly_id,
+        "aero_physics": aero_physics,
+        "assembly": asm_payload,
+        "ocp_validation": ocp_report,
+        "fea": fea,
+        "socket_status": socket_status,
+    }
+
+
+@app.post("/api/aero/analyze")
+async def api_aero_analyze(req: AeroAnalyzeRequest):
+    """Build a real-life aeronautical 3D assembly, compute aerodynamics & stability telemetry, and optionally run coupled FEA."""
+    spec = resolve_coupled_assembly(assembly_id=req.model_id, drivers=req.drivers or None)
+    result = _execute_assembly_pipeline(
+        spec,
+        domain="aeronautical",
+        run_fea=req.run_fea,
+        send_socket=req.send_socket,
+        export_files=req.export_files,
+        include_preview_mesh=req.include_preview_mesh,
+    )
+    result["model_id"] = spec.assembly_id
+    return JSONResponse(result)
+
+
+@app.post("/api/prompt-to-cad")
+async def api_prompt_to_cad(req: PromptToCadRequest):
+    """Unified Prompt-to-CAD endpoint routing Mechanical, Civil (Z=0 / stacked toggle), and Aeronautical models to OpenCASCADE & Fusion 360."""
+    intent = classify_design_intent(req.prompt, domain_hint=req.domain)
+    route = intent.get("route", "catalog")
+    target_id = intent.get("target_id", "flanged_shaft_coupling")
+
+    if route == "civil_floorplan" or target_id == "civil_floorplan":
+        seed_drivers = {**(intent.get("drivers") or {}), **(req.drivers or {})}
+        civil_drivers = parse_civil_prompt(req.prompt, seed_drivers)
+        if req.stacked is not None:
+            civil_drivers["stacked"] = bool(req.stacked)
+        elif "stacked" in req.drivers:
+            civil_drivers["stacked"] = bool(req.drivers["stacked"])
+        result = _execute_civil_build(
+            civil_drivers,
+            export_ifc=True,
+            send_socket=req.send_socket,
+            export_files=req.export_files,
+            include_preview_mesh=req.include_preview_mesh,
+        )
+        result["intent"] = intent
+        return JSONResponse(result)
+
+    aero_ids = {
+        "naca_wing_assembly",
+        "fixed_wing_uav",
+        "wing_rib_spar_box",
+        "ducted_fan_propulsor",
+        "aerospace_rocket",
+    }
+    if target_id in aero_ids:
+        domain = "aeronautical"
+    elif route == "macro" and target_id == "macro_house":
+        domain = "civil"
+    else:
+        domain = req.domain if req.domain != "auto" else "mechanical"
+
+    merged_drivers = {**(intent.get("drivers") or {}), **(req.drivers or {})}
+    if route == "macro":
+        spec = resolve_macro_object(target_id, drivers=merged_drivers)
+    elif route == "arbitrary":
+        spec = await generate_arbitrary_assembly(req.prompt, use_llm=False)
+    else:
+        spec = resolve_coupled_assembly(assembly_id=target_id, drivers=merged_drivers)
+
+    result = _execute_assembly_pipeline(
+        spec,
+        domain=domain,
+        run_fea=req.run_fea,
+        send_socket=req.send_socket,
+        export_files=req.export_files,
+        include_preview_mesh=req.include_preview_mesh,
+    )
+    result["intent"] = intent
+    return JSONResponse(result)
 
 
 @app.post("/api/cam/bundle")
@@ -2361,30 +2610,66 @@ async def serve_index(request: Request):
       </div>
     </div>
 
+    <!-- MULTI-DOMAIN PROMPT-TO-CAD SWITCHER & 1-CLICK PRESETS -->
+    <div class="demo-pills-bar" id="domain-switcher-bar" style="margin-bottom: 8px; border-color: #1e3a5f;">
+      <div class="demo-pills-label">🎯 Target Domain:</div>
+      <button class="pill-btn active" id="dom-auto" type="button" onclick="setDomainMode('auto')"><span>🤖 Auto-Detect</span></button>
+      <button class="pill-btn" id="dom-mechanical" type="button" onclick="setDomainMode('mechanical')"><span>⚙️ Mechanical</span></button>
+      <button class="pill-btn" id="dom-civil" type="button" onclick="setDomainMode('civil')"><span>🏢 Civil (Z=0 / Stacked)</span></button>
+      <button class="pill-btn" id="dom-aeronautical" type="button" onclick="setDomainMode('aeronautical')"><span>✈️ Aeronautical &amp; Physics</span></button>
+      <button class="btn btn-secondary" id="btn-civil-stack-toggle" type="button" onclick="toggleCivilStacked()" style="margin-left: auto; padding: 6px 12px; font-size: 12px;">
+        <span>📐 Civil Mode: Separate Floors (Z=0)</span>
+      </button>
+    </div>
+
     <!-- 1-CLICK PRODUCT EXAMPLE PILLS -->
     <div class="demo-pills-bar">
-      <div class="demo-pills-label">⚡ Evaluation Presets:</div>
+      <div class="demo-pills-label">⚡ Prompt Presets:</div>
+      <button class="pill-btn" id="pill-rover" onclick="selectDomainPreset('6-wheel planetary Mars rover with camera mast', 'mechanical', 'rover')">
+        <span>🛸 6-Wheel Rover</span>
+      </button>
+      <button class="pill-btn" id="pill-rocket" onclick="selectDomainPreset('Aerodynamic 2-stage rocket with 4 delta fins and bell nozzle', 'aeronautical', 'rocket')">
+        <span>🚀 Orbital Rocket</span>
+      </button>
+      <button class="pill-btn" id="pill-motor" onclick="selectDomainPreset('TEFC 3-phase electric induction motor with cooling fins', 'mechanical', 'motor')">
+        <span>⚡ Electric Motor</span>
+      </button>
+      <button class="pill-btn" id="pill-screw" onclick="selectDomainPreset('M12 x 60mm ISO hex bolt screw and matching hex nut', 'mechanical', 'screw')">
+        <span>🔩 ISO Screw &amp; Nut</span>
+      </button>
+      <button class="pill-btn" id="pill-civil" onclick="selectDomainPreset('2-floor 1800 sq ft residential house with 3 bedrooms, living room, dining hall, kitchen, 2 washrooms, balcony', 'civil', 'civil')">
+        <span>🏢 1800 sqft 2-Floor House (Z=0)</span>
+      </button>
+      <button class="pill-btn" id="pill-uav" onclick="selectDomainPreset('Fixed-wing composite UAV aircraft NACA 2412 1800mm wingspan', 'aeronautical', 'uav')">
+        <span>🛩️ Fixed-Wing UAV</span>
+      </button>
+      <button class="pill-btn" id="pill-wing" onclick="selectDomainPreset('Swept NACA 4412 tapered wing 1400mm span 15 deg sweep', 'aeronautical', 'wing')">
+        <span>🌬️ NACA Swept Wing</span>
+      </button>
+      <button class="pill-btn" id="pill-fan" onclick="selectDomainPreset('120mm ducted fan electric propulsor with 7 NACA blades', 'aeronautical', 'fan')">
+        <span>🌀 Ducted Turbofan</span>
+      </button>
       <button class="pill-btn active" id="pill-flange" onclick="selectProductPreset('4-bolt pipe flange coupling', 'flange')">
         <span>⚙️ 4-Bolt Pipe Flange</span>
       </button>
       <button class="pill-btn" id="pill-flange9" onclick="selectProductPreset('circular flange 130mm OD with 9 bolt holes and 35mm bore', 'flange9')">
-        <span>⚙️ 9-Bolt Flange (circular_flange)</span>
+        <span>⚙️ 9-Bolt Flange</span>
       </button>
       <button class="pill-btn" id="pill-nema" onclick="selectProductPreset('NEMA 17 stepper motor L-bracket', 'nema')">
-        <span>🚀 NEMA-17 Motor L-Bracket (l_bracket)</span>
+        <span>📐 NEMA-17 L-Bracket</span>
       </button>
       <button class="pill-btn" id="pill-slot" onclick="selectProductPreset('slotted plate with 2 rail adjusters', 'slot')">
-        <span>🎚️ Slotted Rail Slider (slotted_plate)</span>
+        <span>🎚️ Slotted Plate</span>
       </button>
       <button class="pill-btn" id="pill-plate" onclick="selectProductPreset('140 by 90 mounting plate 15 thick with 25 center bore', 'plate')">
-        <span>🛡️ Heavy Mounting Plate (rectangular_plate)</span>
+        <span>🛡️ Heavy Plate</span>
       </button>
     </div>
 
     <!-- PROMPT & MULTI-MODAL SKETCH UPLOAD CARD -->
     <div class="prompt-card">
       <div class="prompt-header">
-        <h2>⚡ Vision-Language CAD Reasoning (qwen2.5vl:7b / qwen2.5:7b Local Inference)</h2>
+        <h2>⚡ Prompt-to-CAD Engine (Mechanical • Civil Z=0 / Stacked • Aeronautical Physics • Fusion 360)</h2>
         <span style="font-size: 12px; color: var(--text-muted);" id="prompt-engine-label">Engine: Local Ollama (qwen2.5:7b + qwen2.5vl:7b)</span>
       </div>
       <div class="prompt-row">
@@ -2392,9 +2677,9 @@ async def serve_index(request: Request):
           type="text" 
           id="prompt-input" 
           class="prompt-input" 
-          placeholder="Type any mechanical prompt (e.g. 4-bolt pipe flange coupling, circular flange with 9 bolt holes)..." 
+          placeholder="Prompt anything: '6-wheel rover', 'M12 bolt screw', '2-floor 1800 sqft 3BHK house', 'NACA 4412 fixed-wing UAV'..." 
           value="4-bolt pipe flange coupling"
-          onkeydown="if(event.key === 'Enter') parsePrompt();"
+          onkeydown="if(event.key === 'Enter') handlePromptEnter();"
         />
 
         <!-- MULTI-MODAL 2D SKETCH UPLOAD INPUT -->
@@ -2411,7 +2696,10 @@ async def serve_index(request: Request):
         </div>
 
         <button class="btn" id="btn-parse-prompt" onclick="parsePrompt()">
-          <span>⚡ Decompose Product & Generate BOM</span>
+          <span>⚡ Decompose Product &amp; BOM</span>
+        </button>
+        <button class="btn" id="btn-prompt-to-cad" type="button" onclick="runPromptToCad()" style="background: linear-gradient(135deg, #0ea5e9, #10b981);">
+          <span>🚀 Prompt → 3D CAD (OpenCASCADE + Fusion)</span>
         </button>
       </div>
     </div>
@@ -2489,11 +2777,11 @@ async def serve_index(request: Request):
       </div>
     </div>
 
-    <!-- COUPLED MULTI-PART ASSEMBLY & BIM VERIFICATION PANEL (v3.1 - 12 DEPARTMENTS) -->
+    <!-- COUPLED MULTI-PART ASSEMBLY & BIM VERIFICATION PANEL (MULTI-DOMAIN KERNEL) -->
     <div class="prompt-card" style="margin-bottom: 16px;">
       <div class="prompt-header">
-        <h2>🧩 Coupled 12-Department Assembly Kernel (OpenCASCADE + bd_warehouse + 3D Orbit)</h2>
-        <span style="font-size: 12px; color: var(--accent-emerald);" id="asm-status-chip">Loading 12-Department Catalog...</span>
+        <h2>🧩 Multi-Domain 3D Assembly Kernel (Mechanical + Civil Z=0/Stacked + Aeronautical Physics)</h2>
+        <span style="font-size: 12px; color: var(--accent-emerald);" id="asm-status-chip">Loading Multi-Domain Catalog...</span>
       </div>
 
       <!-- DEPARTMENT FILTER PILLS -->
@@ -2507,12 +2795,15 @@ async def serve_index(request: Request):
               <select id="asm-preset-select" class="prompt-input" style="padding: 8px 10px; width: 100%;" onchange="onSelectCatalogAssembly()"></select>
               <div id="asm-desc-text" style="font-size: 11px; color: var(--text-muted); margin-top: 4px;"></div>
             </div>
-            <div style="display: flex; gap: 6px;">
+            <div style="display: flex; gap: 6px; flex-wrap: wrap;">
               <button class="btn" id="btn-asm-build" type="button" onclick="buildCoupledAssembly(true)">
                 <span>⚙️ Build + STEP</span>
               </button>
               <button class="btn btn-secondary" type="button" id="btn-asm-animate" onclick="toggleAssemblyAnimate()">
                 <span>▶ Animate</span>
+              </button>
+              <button class="btn btn-secondary" type="button" id="btn-studio-civil-toggle" onclick="toggleCivilStacked()">
+                <span>📐 Civil Z=0 / Stack</span>
               </button>
               <button class="btn btn-secondary" type="button" onclick="testBimHouse()">
                 <span>🏠 BIM IFC4</span>
@@ -2556,6 +2847,8 @@ async def serve_index(request: Request):
           <canvas id="hud-3d-canvas" width="540" height="330" style="width: 100%; height: 330px; display: block; cursor: grab;"></canvas>
         </div>
       </div>
+
+      <div id="domain-telemetry-hud" style="display: none; margin-top: 10px; background: #0d131f; border: 1px solid #1e3a5f; border-radius: 8px; padding: 10px; font-family: var(--font-mono); font-size: 11px;"></div>
 
       <div id="asm-report-box" style="margin-top: 10px; font-family: var(--font-mono); font-size: 11px; color: #94a3b8;">
         Select any department assembly to build 3D B-Rep geometry, verify zero clashes, export .STEP/.STL, and stream to Fusion 360.
@@ -3490,9 +3783,224 @@ async def serve_index(request: Request):
       }
     }
 
+    let currentDomainMode = 'auto';
+    let civilStacked = false;
+    let lastCivilPrompt = '2-floor 1800 sq ft residential house with 3 bedrooms, living room, dining hall, kitchen, 2 washrooms, balcony';
+
+    function setDomainMode(mode) {
+      currentDomainMode = mode || 'auto';
+      document.querySelectorAll('#domain-switcher-bar .pill-btn').forEach(b => b.classList.remove('active'));
+      const activeEl = document.getElementById('dom-' + currentDomainMode);
+      if (activeEl) activeEl.classList.add('active');
+    }
+
+    function syncCivilToggleButtons() {
+      const topBtn = document.getElementById('btn-civil-stack-toggle');
+      const studioBtn = document.getElementById('btn-studio-civil-toggle');
+      if (topBtn) {
+        topBtn.innerHTML = civilStacked
+          ? '<span>🏢 Civil Mode: Stacked Floors (+Roof)</span>'
+          : '<span>📐 Civil Mode: Separate Floors (Z=0)</span>';
+        topBtn.style.borderColor = civilStacked ? '#10b981' : '#38bdf8';
+      }
+      if (studioBtn) {
+        studioBtn.innerHTML = civilStacked
+          ? '<span>🏢 Stacked (Click for Z=0)</span>'
+          : '<span>📐 Z=0 Separate (Click to Stack)</span>';
+      }
+    }
+
+    function renderDomainTelemetry(data) {
+      const hud = document.getElementById('domain-telemetry-hud');
+      if (!hud) return;
+      const asm = data.assembly || {};
+      const md = asm.master_drivers || {};
+      const aero = data.aero_physics || md.aero_physics || null;
+      const civil = data.civil_plan || (asm.assembly_id === 'civil_floorplan' ? md : null);
+
+      if (aero && typeof aero === 'object') {
+        const items = [];
+        if (aero.naca_code) items.push(`Airfoil: <strong>NACA ${escapeHtml(aero.naca_code)}</strong>`);
+        if (aero.cl !== undefined) items.push(`C<sub>L</sub>: <strong>${aero.cl}</strong>`);
+        if (aero.cd !== undefined) items.push(`C<sub>D</sub>: <strong>${aero.cd}</strong>`);
+        if (aero.lift_to_drag !== undefined) items.push(`L/D: <strong>${aero.lift_to_drag}</strong>`);
+        if (aero.reynolds_number !== undefined) items.push(`Re: <strong>${Number(aero.reynolds_number).toLocaleString()}</strong>`);
+        if (aero.mach_number !== undefined) items.push(`Mach: <strong>${aero.mach_number}</strong>`);
+        if (aero.stall_speed_ms !== undefined) items.push(`V<sub>stall</sub>: <strong>${aero.stall_speed_ms} m/s</strong>`);
+        if (aero.lift_n !== undefined) items.push(`Lift: <strong>${aero.lift_n} N</strong>`);
+        if (aero.drag_n !== undefined) items.push(`Drag: <strong>${aero.drag_n} N</strong>`);
+        if (aero.thrust_n !== undefined) items.push(`Thrust: <strong>${aero.thrust_n} N</strong>`);
+        if (aero.thrust_to_weight_ratio !== undefined) items.push(`TWR: <strong>${aero.thrust_to_weight_ratio}</strong>`);
+        if (aero.stability_margin_calibers !== undefined) items.push(`Static Margin: <strong>${aero.stability_margin_calibers} cal</strong> (${aero.statically_stable ? 'STABLE' : 'MARGINAL'})`);
+        if (aero.recommended_spar_mm !== undefined) items.push(`Spar Sizing: <strong>${aero.recommended_spar_mm} mm</strong>`);
+        if (aero.fea_coupled_force_n !== undefined) items.push(`FEA Load: <strong>${aero.fea_coupled_force_n} N</strong>`);
+        hud.style.display = 'block';
+        hud.innerHTML = `<div style="color:#38bdf8;font-weight:700;margin-bottom:4px;">✈️ AERODYNAMICS &amp; FLIGHT PHYSICS TELEMETRY</div>
+          <div style="display:flex;flex-wrap:wrap;gap:12px;color:#e2e8f0;">${items.join(' • ')}</div>`;
+        return;
+      }
+
+      if (civil && typeof civil === 'object' && (civil.floors || civil.total_built_up_area_sqft)) {
+        const modeTag = civil.stacked
+          ? '<span style="color:#f59e0b;font-weight:700;">STACKED 3D BUILDING (+ROOF)</span>'
+          : '<span style="color:#10b981;font-weight:700;">SEPARATE FLOORS ON Z=0 (SIDE-BY-SIDE)</span>';
+        const roomsTxt = (civil.room_schedule || []).map(r => `${escapeHtml(r.room)} (${r.area_m2}m²)`).slice(0, 12).join(', ');
+        hud.style.display = 'block';
+        hud.innerHTML = `<div style="color:#38bdf8;font-weight:700;margin-bottom:4px;">🏢 CIVIL SPACE PLAN &amp; BIM SCHEDULE — ${modeTag}</div>
+          <div style="color:#e2e8f0;">Floors: <strong>${civil.floors}</strong> | Built-Up: <strong>${civil.total_built_up_area_sqft} sq.ft (${civil.total_built_up_area_m2} m²)</strong> | Footprint: <strong>${civil.width_m}m × ${civil.depth_m}m</strong> | Concrete: <strong>${civil.estimated_concrete_m3} m³</strong> | Steel: <strong>${civil.estimated_steel_tons} t</strong></div>
+          ${roomsTxt ? `<div style="color:#94a3b8;margin-top:4px;">Rooms: ${roomsTxt}</div>` : ''}`;
+        return;
+      }
+
+      hud.style.display = 'none';
+      hud.innerHTML = '';
+    }
+
+    async function applyPromptToCadResult(data, targetPrompt) {
+      const box = document.getElementById('asm-report-box');
+      const chip = document.getElementById('asm-status-chip');
+      const ocp = data.ocp_validation || {};
+      if (data.assembly) {
+        renderPartsDrawer(data.assembly, ocp);
+        document.getElementById('hud-product-title').innerText = data.assembly.title || targetPrompt;
+        document.getElementById('hud-topology-val').innerText = data.assembly.assembly_id || data.domain;
+        document.getElementById('dag-json').innerText = JSON.stringify(data.assembly, null, 2);
+      }
+      if (typeof data.stacked === 'boolean') {
+        civilStacked = data.stacked;
+        syncCivilToggleButtons();
+      }
+      renderDomainTelemetry(data);
+      if (data.success) {
+        currentPreviewMeshes = ocp.preview_mesh || [];
+        window.lastCaeTarget = {
+          assembly_id: data.assembly.assembly_id,
+          title: data.assembly.title,
+          step_path: (ocp.parts && ocp.parts[0] && ocp.parts[0].step_path) || ocp.assembly_step_path,
+          stl_path: ocp.assembly_stl_path,
+          material: (data.assembly.parts && data.assembly.parts[0] && data.assembly.parts[0].material) || 'Aluminum 6061-T6'
+        };
+        render3DMeshCanvas();
+        chip.style.color = '#10b981';
+        chip.innerText = `VALIDATED [${String(data.domain || '').toUpperCase()}] (${(ocp.parts || []).length} parts, 0 clashes, ${ocp.total_mass_g} g)`;
+        const ifcTxt = data.bim && data.bim.ifc_path ? ` | IFC4: <code>${escapeHtml(data.bim.ifc_path)}</code>` : '';
+        box.innerHTML = `✅ <strong>${escapeHtml(data.assembly.title)}</strong> | Mass: ${ocp.total_mass_g}g | STEP: <code>${escapeHtml(ocp.assembly_step_path || 'Preview Only')}</code>${ifcTxt} | Fusion: ${escapeHtml((data.socket_status && data.socket_status.status) || 'SKIPPED')}`;
+        if (data.socket_status) updateSocketUI(data.socket_status);
+      } else {
+        chip.style.color = '#f43f5e';
+        chip.innerText = 'CAD VALIDATION BLOCKED';
+        box.innerText = '🚫 ' + ((ocp.errors || ['Unknown OpenCASCADE error']).join(' | '));
+      }
+    }
+
+    function handlePromptEnter() {
+      const val = ((document.getElementById('prompt-input') || {}).value || '').trim();
+      if (!val) return;
+      if (
+        currentDomainMode !== 'auto' ||
+        /(rover|rocket|motor|screw|hex bolt|fastener|uav|wing|airfoil|naca|propulsor|turbofan|sqft|sq[.]?ft|sqm|bhk|bedroom|washroom|bathroom|kitchen|living room|dining|unstacked|separate floor|apartment|villa)/i.test(val)
+      ) {
+        runPromptToCad();
+      } else {
+        parsePrompt();
+      }
+    }
+
+    async function runPromptToCad() {
+      const input = document.getElementById('prompt-input');
+      const prompt = (input ? input.value : '').trim();
+      if (!prompt) return;
+      if (currentDomainMode === 'civil') lastCivilPrompt = prompt;
+      const btn = document.getElementById('btn-prompt-to-cad');
+      const box = document.getElementById('asm-report-box');
+      const chip = document.getElementById('asm-status-chip');
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<span>⏳ Synthesizing 3D CAD...</span>';
+      }
+      chip.style.color = '#f59e0b';
+      chip.innerText = 'Synthesizing Multi-Domain OpenCASCADE Geometry & Streaming to Fusion 360...';
+      box.innerText = `Synthesizing "${prompt}" (${currentDomainMode})...`;
+      try {
+        const res = await fetch('/api/prompt-to-cad', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt,
+            domain: currentDomainMode,
+            stacked: currentDomainMode === 'civil' ? civilStacked : null,
+            export_files: true,
+            include_preview_mesh: true,
+            send_socket: document.getElementById('chk-auto-send').checked
+          })
+        });
+        const data = await res.json();
+        if (data.domain === 'civil') {
+          lastCivilPrompt = prompt;
+          setDomainMode('civil');
+        }
+        await applyPromptToCadResult(data, prompt);
+      } catch (err) {
+        box.innerText = 'Prompt-to-CAD Error: ' + err;
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = '<span>🚀 Prompt → 3D CAD (OpenCASCADE + Fusion)</span>';
+        }
+      }
+    }
+
+    async function toggleCivilStacked() {
+      civilStacked = !civilStacked;
+      syncCivilToggleButtons();
+      setDomainMode('civil');
+      const curPrompt = (document.getElementById('prompt-input').value || '').trim();
+      const targetPrompt = /(floor|storey|story|bhk|house|apartment|villa|sqft|sq[.]ft|bedroom|washroom)/i.test(curPrompt)
+        ? curPrompt
+        : lastCivilPrompt;
+      lastCivilPrompt = targetPrompt;
+      document.getElementById('prompt-input').value = targetPrompt;
+      const box = document.getElementById('asm-report-box');
+      const chip = document.getElementById('asm-status-chip');
+      chip.style.color = '#f59e0b';
+      chip.innerText = civilStacked ? 'Stacking Floors Vertically...' : 'Laying Out Separate Floors on Z=0...';
+      try {
+        const res = await fetch('/api/civil/build', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: targetPrompt,
+            stacked: civilStacked,
+            export_ifc: true,
+            export_files: true,
+            include_preview_mesh: true,
+            send_socket: document.getElementById('chk-auto-send').checked
+          })
+        });
+        const data = await res.json();
+        await applyPromptToCadResult(data, targetPrompt);
+      } catch (err) {
+        box.innerText = 'Civil Toggle Error: ' + err;
+      }
+    }
+
+    function selectDomainPreset(promptText, domain, pillKey) {
+      document.querySelectorAll('.demo-pills-bar .pill-btn').forEach(b => b.classList.remove('active'));
+      const activeBtn = document.getElementById('pill-' + pillKey);
+      if (activeBtn) activeBtn.classList.add('active');
+      setDomainMode(domain);
+      if (domain === 'civil') {
+        civilStacked = false;
+        syncCivilToggleButtons();
+        lastCivilPrompt = promptText;
+      }
+      document.getElementById('prompt-input').value = promptText;
+      runPromptToCad();
+    }
+
     async function loadAssemblyCatalog() {
       try {
-        const res = await fetch('/api/assembly/catalog');
+        const res = await fetch('/api/assembly/catalog?include_extended=true');
         const data = await res.json();
         asmCatalog = data.assemblies || [];
         const depts = ['All', ...(data.departments || [])];
@@ -3667,6 +4175,7 @@ async def serve_index(request: Request):
             material: (data.assembly.parts && data.assembly.parts[0] && data.assembly.parts[0].material) || 'Aluminum 6061-T6'
           };
           render3DMeshCanvas();
+          renderDomainTelemetry(data);
           chip.style.color = '#10b981';
           chip.innerText = `VALIDATED (${ocp.parts.length} parts, 0 clashes, ${ocp.total_mass_g} g)`;
           box.innerHTML = `✅ <strong>${escapeHtml(data.assembly.title)}</strong> | Mass: ${ocp.total_mass_g}g | STEP: <code>${escapeHtml(ocp.assembly_step_path || 'Preview Only')}</code> | Fusion: ${escapeHtml((data.socket_status && data.socket_status.status) || 'SKIPPED')}`;
@@ -4136,6 +4645,7 @@ async def serve_index(request: Request):
         document.body.classList.add('fusion-sidebar');
       }
       init3DCanvasOrbit();
+      syncCivilToggleButtons();
       loadAssemblyCatalog();
       loadMacroCatalog();
       checkServices();

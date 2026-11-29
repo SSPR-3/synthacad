@@ -35,12 +35,14 @@ def generate_bim_house_ifc(
     windows_per_side: int = 2,
     door_width_mm: float = 950.0,
     out_path: Optional[Path] = None,
+    rooms: Optional[List[Dict[str, Any]]] = None,
+    stacked: bool = True,
 ) -> Dict[str, Any]:
     """
     Generate an IFC4 architectural building with floor slabs, perimeter walls,
-    door elements, and Pset metadata validated by buildingSMART IDS.
+    interior room spaces (`IfcSpace`), door elements, and Pset metadata validated by buildingSMART IDS.
     """
-    stories = max(1, min(6, int(stories)))
+    stories = max(1, min(8, int(stories)))
     f = ifcopenshell.api.run("project.create_file", version="IFC4")
     project = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcProject", name="SynthaCAD_BIM_House")
     ifcopenshell.api.run("unit.assign_unit", f, length={"is_metric": True, "raw": "METERS"})
@@ -55,7 +57,7 @@ def generate_bim_house_ifc(
     ifcopenshell.api.run("aggregate.assign_object", f, relating_object=site, products=[building])
 
     wall_t = 0.25
-    elements_created = {"storeys": 0, "slabs": 0, "walls": 0, "doors": 0, "windows": 0, "roofs": 0}
+    elements_created = {"storeys": 0, "slabs": 0, "walls": 0, "doors": 0, "windows": 0, "roofs": 0, "spaces": 0}
 
     for s_idx in range(stories):
         storey = ifcopenshell.api.run(
@@ -118,6 +120,13 @@ def generate_bim_house_ifc(
             ifcopenshell.api.run("spatial.assign_container", f, relating_structure=storey, products=[win])
             elements_created["windows"] += 1
 
+        if rooms:
+            floor_rooms = [r for r in rooms if int(r.get("floor", 1)) == (s_idx + 1)]
+            for rm in floor_rooms:
+                sp = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcSpace", name=str(rm.get("room", "Room")))
+                ifcopenshell.api.run("aggregate.assign_object", f, relating_object=storey, products=[sp])
+                elements_created["spaces"] += 1
+
     # Roof entity
     roof = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcRoof", name="Main_Roof")
     ifcopenshell.api.run("spatial.assign_container", f, relating_structure=building, products=[roof])
@@ -134,6 +143,7 @@ def generate_bim_house_ifc(
         "stories": stories,
         "width_m": width_m,
         "depth_m": depth_m,
+        "stacked": stacked,
         "elements": elements_created,
     }
 

@@ -5,6 +5,11 @@ from __future__ import annotations
 import math
 from typing import Any, Callable, Dict, List, Optional
 
+from .aero_physics import (
+    compute_propulsor_physics,
+    compute_rocket_aerodynamics,
+    compute_wing_aerodynamics,
+)
 from .assembly_schema import (
     AssemblySpec,
     DriverField,
@@ -752,6 +757,13 @@ def build_ducted_fan_propulsor(
         JointSpec(joint_id="j_hub_blades", parent_part_id="02_rotor_hub", child_part_id="03_rotor_blades", joint_type="rigid"),
         JointSpec(joint_id="j_shroud_rotor", parent_part_id="01_duct_shroud", child_part_id="02_rotor_hub", joint_type="revolute", drive_angle_deg=drive_angle_deg),
     ]
+    d["aero_physics"] = compute_propulsor_physics(
+        rotor_diameter_mm=r_dia,
+        hub_diameter_mm=hub_d,
+        blade_count=blades,
+        pitch_angle_deg=pitch,
+    )
+
     driver_schema = [
         DriverField(key="rotor_diameter_mm", label="Rotor Ø", min=90, max=260, step=10, default=160, unit="mm"),
         DriverField(key="blade_count", label="Blade Count", min=2, max=8, step=1, default=5, unit="blades"),
@@ -762,7 +774,7 @@ def build_ducted_fan_propulsor(
         assembly_id="ducted_fan_propulsor",
         title=f"{blades}-Blade Ducted UAV Propulsor (Ø{r_dia:.0f}mm, {pitch:.0f}° Pitch)",
         department="Aeronautical",
-        description="Aerodynamic shrouded propulsor with pitched impeller blades and tip-clearance lock.",
+        description="Aerodynamic shrouded propulsor with pitched NACA impeller blades, tip-clearance lock & momentum thrust physics.",
         master_drivers=d,
         driver_schema=driver_schema,
         explode_factor=exp,
@@ -785,6 +797,9 @@ def build_wing_rib_spar_box(
         "rib_count": 5,
         "spar_diameter_mm": 10.0,
         "rib_thickness_mm": 5.0,
+        "naca_code": "2412",
+        "airspeed_ms": 28.0,
+        "aoa_deg": 5.0,
     }
     if drivers:
         d.update(drivers)
@@ -795,7 +810,18 @@ def build_wing_rib_spar_box(
     ribs = max(2, min(10, int(d["rib_count"])))
     spar_d = min(18.0, float(d["spar_diameter_mm"]))
     rib_t = float(d["rib_thickness_mm"])
+    naca_code = str(d.get("naca_code", "2412"))
     exp = max(0.0, min(1.0, float(explode_factor)))
+
+    d["aero_physics"] = compute_wing_aerodynamics(
+        naca_code=naca_code,
+        wingspan_mm=span,
+        root_chord_mm=chord,
+        tip_chord_mm=chord,
+        sweep_deg=0.0,
+        airspeed_ms=float(d.get("airspeed_ms", 28.0)),
+        aoa_deg=float(d.get("aoa_deg", 5.0)),
+    )
 
     front_x = -chord * 0.22
     rear_x = chord * 0.22
@@ -826,7 +852,7 @@ def build_wing_rib_spar_box(
         ),
         PartSpec(
             part_id="03_wing_ribs",
-            name=f"{ribs}x Matched Airfoil Wing Ribs",
+            name=f"{ribs}x NACA {naca_code} Airfoil Wing Ribs",
             role="ribs",
             shape_type="wing_rib_array",
             params={
@@ -834,6 +860,7 @@ def build_wing_rib_spar_box(
                 "chord_mm": chord,
                 "rib_count": ribs,
                 "rib_thickness_mm": rib_t,
+                "naca_code": naca_code,
                 "front_spar_x": front_x,
                 "rear_spar_x": rear_x,
                 "front_bore_mm": spar_d + 0.3,
@@ -858,9 +885,9 @@ def build_wing_rib_spar_box(
     ]
     return AssemblySpec(
         assembly_id="wing_rib_spar_box",
-        title=f"{ribs}-Rib Wing Box & Twin Spar Assembly ({span:.0f}mm Span)",
+        title=f"{ribs}-Rib NACA {naca_code} Wing Box & Twin Spar ({span:.0f}mm Span)",
         department="Aeronautical",
-        description="Aeronautical wing structure with twin tubular spars aligned through matched rib bores.",
+        description="Aeronautical NACA airfoil wing structure with twin spars aligned through matched rib bores.",
         master_drivers=d,
         driver_schema=driver_schema,
         explode_factor=exp,
@@ -1335,6 +1362,809 @@ def build_orthopedic_bone_plate(
     )
 
 
+def build_planetary_rover(
+    drivers: Optional[Dict[str, Any]] = None,
+    part_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+    explode_factor: float = 0.0,
+    drive_angle_deg: float = 0.0,
+    visibility: Optional[Dict[str, bool]] = None,
+) -> AssemblySpec:
+    d: Dict[str, Any] = {
+        "wheel_count": 6,
+        "wheel_diameter_mm": 65.0,
+        "chassis_width_mm": 160.0,
+        "chassis_length_mm": 240.0,
+        "chassis_height_mm": 55.0,
+        "has_mast": True,
+    }
+    if drivers:
+        d.update(drivers)
+    vis = visibility or {}
+
+    wc = 4 if int(d["wheel_count"]) <= 4 else 6
+    wd = max(35.0, float(d["wheel_diameter_mm"]))
+    wr = wd / 2.0
+    ww = max(18.0, wd * 0.44)
+    cw = max(90.0, float(d["chassis_width_mm"]))
+    cl = max(140.0, float(d["chassis_length_mm"]))
+    ch = max(30.0, float(d["chassis_height_mm"]))
+    has_mast = bool(d.get("has_mast", True))
+    exp = max(0.0, min(1.0, float(explode_factor)))
+
+    z_bot = wr * 0.70 + exp * 18.0
+    z_top = z_bot + ch
+    deck_t = max(3.5, ch * 0.12)
+    arm_gap = 18.0
+    axle_r = max(4.0, wr * 0.20)
+
+    parts: List[PartSpec] = [
+        PartSpec(
+            part_id="01_rover_chassis",
+            name=f"Rover Electronics Chassis ({cw:.0f}x{cl:.0f}mm)",
+            role="chassis",
+            shape_type="box_solid",
+            params={"width_mm": cw, "length_mm": cl, "depth_mm": ch},
+            origin_mm=[0.0, 0.0, z_bot],
+            material="Aluminum 6061-T6",
+            appearance=_mat("Aluminum 6061-T6")["fusion_appearance"],
+            color_rgb=[56, 189, 248],
+            visible=vis.get("01_rover_chassis", True),
+        ),
+        PartSpec(
+            part_id="02_top_equipment_deck",
+            name="Top Solar & Avionics Deck Plate",
+            role="deck",
+            shape_type="box_solid",
+            params={"width_mm": cw * 0.92, "length_mm": cl * 0.92, "depth_mm": deck_t},
+            origin_mm=[0.0, 0.0, z_top + 0.5 + exp * 12.0],
+            material="Structural Steel A36",
+            appearance=_mat("Structural Steel A36")["fusion_appearance"],
+            color_rgb=[148, 163, 184],
+            visible=vis.get("02_top_equipment_deck", True),
+        ),
+        PartSpec(
+            part_id="03_axle_bars",
+            name=f"{wc}x Horizontal Suspension Axle Bars",
+            role="axles",
+            shape_type="rover_axle_array",
+            params={
+                "chassis_width_mm": cw,
+                "chassis_length_mm": cl,
+                "wheel_count": wc,
+                "arm_gap_mm": arm_gap,
+                "axle_radius_mm": axle_r,
+            },
+            origin_mm=[0.0, 0.0, wr],
+            material="Titanium Ti-6Al-4V",
+            appearance=_mat("Titanium Ti-6Al-4V")["fusion_appearance"],
+            color_rgb=[245, 158, 11],
+            visible=vis.get("03_axle_bars", True),
+        ),
+        PartSpec(
+            part_id="04_drive_wheels",
+            name=f"{wc}x Drive Wheels & Hub Rings (Ø{wd:.0f}mm)",
+            role="wheels",
+            shape_type="rover_wheel_array",
+            params={
+                "chassis_width_mm": cw,
+                "chassis_length_mm": cl,
+                "wheel_count": wc,
+                "wheel_diameter_mm": wd,
+                "wheel_width_mm": ww,
+                "arm_gap_mm": arm_gap,
+            },
+            origin_mm=[0.0, 0.0, wr],
+            rotation_deg=[float(drive_angle_deg), 0.0, 0.0],
+            material="Matte Rubber",
+            appearance=_mat("Matte Rubber")["fusion_appearance"],
+            color_rgb=[38, 42, 50],
+            visible=vis.get("04_drive_wheels", True),
+        ),
+    ]
+    joints: List[JointSpec] = [
+        JointSpec(joint_id="j_chassis_deck", parent_part_id="01_rover_chassis", child_part_id="02_top_equipment_deck", joint_type="rigid"),
+        JointSpec(joint_id="j_chassis_axles", parent_part_id="01_rover_chassis", child_part_id="03_axle_bars", joint_type="rigid"),
+        JointSpec(joint_id="j_axles_wheels", parent_part_id="03_axle_bars", child_part_id="04_drive_wheels", joint_type="revolute", axis=[1.0, 0.0, 0.0], drive_angle_deg=drive_angle_deg),
+    ]
+
+    if has_mast:
+        mast_d = max(10.0, min(cw, cl) * 0.09)
+        mast_h = max(45.0, ch * 1.15)
+        y_mast = cl * 0.28
+        z_mast = z_top + deck_t + 1.0 + exp * 26.0
+        parts.append(
+            PartSpec(
+                part_id="05_mast_column",
+                name="Vertical Camera Mast Post",
+                role="mast",
+                shape_type="cylinder",
+                params={"diameter_mm": mast_d, "length_mm": mast_h},
+                origin_mm=[0.0, y_mast, z_mast],
+                material="Aluminum 6061-T6",
+                appearance=_mat("Aluminum 6061-T6")["fusion_appearance"],
+                color_rgb=[226, 232, 240],
+                visible=vis.get("05_mast_column", True),
+            )
+        )
+        parts.append(
+            PartSpec(
+                part_id="06_stereo_camera_head",
+                name="Twin-Lens Stereo Camera Housing",
+                role="sensor_head",
+                shape_type="box_solid",
+                params={"width_mm": max(36.0, cw * 0.34), "length_mm": max(18.0, cl * 0.12), "depth_mm": max(15.0, ch * 0.36)},
+                origin_mm=[0.0, y_mast, z_mast + mast_h + 0.5 + exp * 12.0],
+                material="Copper C110",
+                appearance=_mat("Copper C110")["fusion_appearance"],
+                color_rgb=[16, 185, 129],
+                visible=vis.get("06_stereo_camera_head", True),
+            )
+        )
+        joints.append(JointSpec(joint_id="j_mast", parent_part_id="02_top_equipment_deck", child_part_id="05_mast_column", joint_type="rigid"))
+        joints.append(JointSpec(joint_id="j_cam_head", parent_part_id="05_mast_column", child_part_id="06_stereo_camera_head", joint_type="rigid"))
+
+    driver_schema = [
+        DriverField(key="wheel_count", label="Wheel Count", min=4, max=6, step=2, default=6, unit="wheels"),
+        DriverField(key="wheel_diameter_mm", label="Wheel Ø", min=40, max=110, step=5, default=65, unit="mm"),
+        DriverField(key="chassis_width_mm", label="Chassis Width", min=100, max=260, step=10, default=160, unit="mm"),
+        DriverField(key="chassis_length_mm", label="Chassis Length", min=150, max=360, step=10, default=240, unit="mm"),
+    ]
+    return AssemblySpec(
+        assembly_id="planetary_rover",
+        title=f"{wc}WD Planetary Exploration Rover (Ø{wd:.0f}mm Wheels)",
+        department="Mechanical",
+        description="Multi-wheel planetary rover with raised chassis, deck plate, direct axle bars, wheels & twin-lens mast.",
+        master_drivers=d,
+        driver_schema=driver_schema,
+        explode_factor=exp,
+        drive_angle_deg=drive_angle_deg,
+        parts=parts,
+        joints=joints,
+    )
+
+
+def build_aerospace_rocket(
+    drivers: Optional[Dict[str, Any]] = None,
+    part_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+    explode_factor: float = 0.0,
+    drive_angle_deg: float = 0.0,
+    visibility: Optional[Dict[str, bool]] = None,
+) -> AssemblySpec:
+    d: Dict[str, Any] = {
+        "body_diameter_mm": 80.0,
+        "booster_length_mm": 280.0,
+        "nose_length_mm": 120.0,
+        "fin_count": 4,
+        "fin_span_mm": 52.0,
+        "chamber_pressure_bar": 35.0,
+        "velocity_ms": 180.0,
+        "altitude_m": 1000.0,
+    }
+    if drivers:
+        d.update(drivers)
+    vis = visibility or {}
+
+    bd = max(36.0, float(d["body_diameter_mm"]))
+    bl = max(120.0, float(d["booster_length_mm"]))
+    nl = max(60.0, float(d["nose_length_mm"]))
+    fins = max(3, min(6, int(d["fin_count"])))
+    fspan = max(20.0, float(d["fin_span_mm"]))
+    upper_d = bd * 0.72
+    nozzle_h = max(36.0, bd * 0.65)
+    throat_d = bd * 0.24
+    exit_d = bd * 0.62
+    payload_l = max(60.0, bl * 0.38)
+    inter_h = max(26.0, bd * 0.45)
+    exp = max(0.0, min(1.0, float(explode_factor)))
+
+    d["aero_physics"] = compute_rocket_aerodynamics(
+        body_dia_mm=bd,
+        body_length_mm=bl + inter_h + payload_l,
+        nose_length_mm=nl,
+        fin_count=fins,
+        fin_span_mm=fspan,
+        fin_root_chord_mm=min(bl * 0.45, 95.0),
+        chamber_pressure_bar=float(d.get("chamber_pressure_bar", 35.0)),
+        throat_dia_mm=throat_d,
+        exit_dia_mm=exit_d,
+        velocity_ms=float(d.get("velocity_ms", 180.0)),
+        altitude_m=float(d.get("altitude_m", 1000.0)),
+    )
+
+    z_noz = 0.0
+    z_boost = nozzle_h + 0.5 + exp * 18.0
+    z_inter = z_boost + bl + 0.5 + exp * 18.0
+    z_pay = z_inter + inter_h + 0.5 + exp * 18.0
+    z_nose = z_pay + payload_l + 0.5 + exp * 18.0
+
+    parts = [
+        PartSpec(
+            part_id="01_bell_nozzle",
+            name="De Laval Converging-Diverging Bell Nozzle",
+            role="nozzle",
+            shape_type="rocket_nozzle_bell",
+            params={"throat_dia_mm": throat_d, "exit_dia_mm": exit_d, "height_mm": nozzle_h},
+            origin_mm=[0.0, 0.0, z_noz],
+            material="Copper C110",
+            appearance=_mat("Copper C110")["fusion_appearance"],
+            color_rgb=[245, 158, 11],
+            visible=vis.get("01_bell_nozzle", True),
+        ),
+        PartSpec(
+            part_id="02_booster_stage",
+            name=f"Main Propellant Booster Tank (Ø{bd:.0f}mm)",
+            role="booster",
+            shape_type="cylinder",
+            params={"diameter_mm": bd, "length_mm": bl},
+            origin_mm=[0.0, 0.0, z_boost],
+            material="Aluminum 6061-T6",
+            appearance=_mat("Aluminum 6061-T6")["fusion_appearance"],
+            color_rgb=[226, 232, 240],
+            visible=vis.get("02_booster_stage", True),
+        ),
+        PartSpec(
+            part_id="03_interstage_cone",
+            name="Interstage Adapter Frustum",
+            role="interstage",
+            shape_type="cone_solid",
+            params={"bottom_radius_mm": bd / 2.0, "top_radius_mm": upper_d / 2.0, "height_mm": inter_h},
+            origin_mm=[0.0, 0.0, z_inter],
+            material="Titanium Ti-6Al-4V",
+            appearance=_mat("Titanium Ti-6Al-4V")["fusion_appearance"],
+            color_rgb=[100, 116, 139],
+            visible=vis.get("03_interstage_cone", True),
+        ),
+        PartSpec(
+            part_id="04_payload_fairing",
+            name="Upper Payload Fairing Bay",
+            role="fairing",
+            shape_type="cylinder",
+            params={"diameter_mm": upper_d, "length_mm": payload_l},
+            origin_mm=[0.0, 0.0, z_pay],
+            material="Aluminum 6061-T6",
+            appearance=_mat("Aluminum 6061-T6")["fusion_appearance"],
+            color_rgb=[56, 189, 248],
+            visible=vis.get("04_payload_fairing", True),
+        ),
+        PartSpec(
+            part_id="05_nose_cone",
+            name="Aerodynamic Nose Cone Fairing",
+            role="nose",
+            shape_type="cone_solid",
+            params={"bottom_radius_mm": upper_d / 2.0, "top_radius_mm": 1.5, "height_mm": nl},
+            origin_mm=[0.0, 0.0, z_nose],
+            material="Titanium Ti-6Al-4V",
+            appearance=_mat("Titanium Ti-6Al-4V")["fusion_appearance"],
+            color_rgb=[245, 158, 11],
+            visible=vis.get("05_nose_cone", True),
+        ),
+        PartSpec(
+            part_id="06_delta_fins",
+            name=f"{fins}x Swept Delta Stabilizer Fins",
+            role="fins",
+            shape_type="delta_fin_array",
+            params={
+                "body_radius_mm": bd / 2.0 + 0.5,
+                "fin_count": fins,
+                "fin_span_mm": fspan,
+                "fin_chord_mm": min(bl * 0.45, 95.0),
+                "fin_thickness_mm": 4.0,
+            },
+            origin_mm=[0.0, 0.0, z_boost + 8.0],
+            material="Titanium Ti-6Al-4V",
+            appearance=_mat("Titanium Ti-6Al-4V")["fusion_appearance"],
+            color_rgb=[16, 185, 129],
+            visible=vis.get("06_delta_fins", True),
+        ),
+    ]
+    joints = [
+        JointSpec(joint_id="j_noz_boost", parent_part_id="02_booster_stage", child_part_id="01_bell_nozzle", joint_type="rigid"),
+        JointSpec(joint_id="j_boost_fins", parent_part_id="02_booster_stage", child_part_id="06_delta_fins", joint_type="rigid"),
+        JointSpec(joint_id="j_boost_inter", parent_part_id="02_booster_stage", child_part_id="03_interstage_cone", joint_type="rigid"),
+        JointSpec(joint_id="j_inter_pay", parent_part_id="03_interstage_cone", child_part_id="04_payload_fairing", joint_type="rigid"),
+        JointSpec(joint_id="j_pay_nose", parent_part_id="04_payload_fairing", child_part_id="05_nose_cone", joint_type="rigid"),
+    ]
+    driver_schema = [
+        DriverField(key="body_diameter_mm", label="Airframe Ø", min=40, max=160, step=5, default=80, unit="mm"),
+        DriverField(key="booster_length_mm", label="Booster Length", min=160, max=500, step=20, default=280, unit="mm"),
+        DriverField(key="fin_count", label="Fin Count", min=3, max=6, step=1, default=4, unit="fins"),
+        DriverField(key="fin_span_mm", label="Fin Span", min=25, max=100, step=5, default=52, unit="mm"),
+    ]
+    return AssemblySpec(
+        assembly_id="aerospace_rocket",
+        title=f"Two-Stage Sounding Rocket (Ø{bd:.0f}mm, {fins} Fins, De Laval Nozzle)",
+        department="Aeronautical",
+        description="Aerospace launch vehicle with De Laval bell nozzle, delta fins & Barrowman CP/CG stability solver.",
+        master_drivers=d,
+        driver_schema=driver_schema,
+        explode_factor=exp,
+        drive_angle_deg=drive_angle_deg,
+        parts=parts,
+        joints=joints,
+    )
+
+
+def build_electric_motor(
+    drivers: Optional[Dict[str, Any]] = None,
+    part_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+    explode_factor: float = 0.0,
+    drive_angle_deg: float = 0.0,
+    visibility: Optional[Dict[str, bool]] = None,
+) -> AssemblySpec:
+    d: Dict[str, Any] = {
+        "frame_diameter_mm": 86.0,
+        "stator_length_mm": 96.0,
+        "shaft_diameter_mm": 14.0,
+        "shaft_length_mm": 38.0,
+        "bolt_count": 4,
+    }
+    if drivers:
+        d.update(drivers)
+    vis = visibility or {}
+
+    fd = max(42.0, float(d["frame_diameter_mm"]))
+    sl = max(40.0, float(d["stator_length_mm"]))
+    sd = max(5.0, min(fd * 0.35, float(d["shaft_diameter_mm"])))
+    sh_l = max(18.0, float(d["shaft_length_mm"]))
+    bc = max(2, min(8, int(d["bolt_count"])))
+    fin_h = 4.5
+    rear_h = 14.0
+    front_h = 10.0
+    exp = max(0.0, min(1.0, float(explode_factor)))
+
+    z_rear = 0.0
+    z_stator = rear_h + 0.5 + exp * 16.0
+    z_front = z_stator + sl + 0.5 + exp * 16.0
+    z_shaft = z_front + front_h + 0.5 + exp * 22.0
+
+    parts = [
+        PartSpec(
+            part_id="01_rear_endbell",
+            name="Rear Bearing End-Bell Cap",
+            role="endbell",
+            shape_type="cylinder",
+            params={"diameter_mm": fd, "length_mm": rear_h},
+            origin_mm=[0.0, 0.0, z_rear],
+            material="Structural Steel A36",
+            appearance=_mat("Structural Steel A36")["fusion_appearance"],
+            color_rgb=[71, 85, 105],
+            visible=vis.get("01_rear_endbell", True),
+        ),
+        PartSpec(
+            part_id="02_stator_housing",
+            name=f"Finned Aluminum Stator Frame (Ø{fd:.0f}mm)",
+            role="stator",
+            shape_type="finned_motor_housing",
+            params={"diameter_mm": fd, "length_mm": sl, "fin_count": 16, "fin_height_mm": fin_h},
+            origin_mm=[0.0, 0.0, z_stator],
+            material="Aluminum 6061-T6",
+            appearance=_mat("Aluminum 6061-T6")["fusion_appearance"],
+            color_rgb=[56, 189, 248],
+            visible=vis.get("02_stator_housing", True),
+        ),
+        PartSpec(
+            part_id="03_front_mounting_flange",
+            name=f"Front {bc}-Bolt Faceplate Flange",
+            role="flange",
+            shape_type="circular_flange",
+            params={
+                "width_mm": fd + 18.0,
+                "length_mm": fd + 18.0,
+                "depth_mm": front_h,
+                "center_bore": sd + 2.0,
+                "bolt_count": bc,
+                "bolt_hole_mm": 5.5,
+                "pcd_mm": fd + 4.0,
+            },
+            origin_mm=[0.0, 0.0, z_front],
+            material="Structural Steel A36",
+            appearance=_mat("Structural Steel A36")["fusion_appearance"],
+            color_rgb=[148, 163, 184],
+            visible=vis.get("03_front_mounting_flange", True),
+        ),
+        PartSpec(
+            part_id="04_rotor_shaft",
+            name=f"Hardened Rotor Drive Shaft (Ø{sd:.0f}mm)",
+            role="shaft",
+            shape_type="cylinder",
+            params={"diameter_mm": sd, "length_mm": sh_l},
+            origin_mm=[0.0, 0.0, z_shaft],
+            rotation_deg=[0.0, 0.0, drive_angle_deg],
+            material="Titanium Ti-6Al-4V",
+            appearance=_mat("Titanium Ti-6Al-4V")["fusion_appearance"],
+            color_rgb=[245, 158, 11],
+            visible=vis.get("04_rotor_shaft", True),
+        ),
+        PartSpec(
+            part_id="05_terminal_box",
+            name="Power & Encoder Terminal Box",
+            role="terminal",
+            shape_type="box_solid",
+            params={"width_mm": 30.0, "length_mm": 34.0, "depth_mm": 16.0},
+            origin_mm=[0.0, fd / 2.0 + fin_h + 18.0, z_stator + sl * 0.45],
+            material="Matte Rubber",
+            appearance=_mat("Matte Rubber")["fusion_appearance"],
+            color_rgb=[38, 42, 50],
+            visible=vis.get("05_terminal_box", True),
+        ),
+    ]
+    joints = [
+        JointSpec(joint_id="j_rear_stator", parent_part_id="01_rear_endbell", child_part_id="02_stator_housing", joint_type="rigid"),
+        JointSpec(joint_id="j_stator_front", parent_part_id="02_stator_housing", child_part_id="03_front_mounting_flange", joint_type="rigid"),
+        JointSpec(joint_id="j_stator_term", parent_part_id="02_stator_housing", child_part_id="05_terminal_box", joint_type="rigid"),
+        JointSpec(joint_id="j_front_shaft", parent_part_id="03_front_mounting_flange", child_part_id="04_rotor_shaft", joint_type="revolute", axis=[0.0, 0.0, 1.0], drive_angle_deg=drive_angle_deg),
+    ]
+    driver_schema = [
+        DriverField(key="frame_diameter_mm", label="Frame Ø", min=42, max=160, step=2, default=86, unit="mm"),
+        DriverField(key="stator_length_mm", label="Stator Length", min=40, max=200, step=4, default=96, unit="mm"),
+        DriverField(key="shaft_diameter_mm", label="Shaft Ø", min=5, max=32, step=1, default=14, unit="mm"),
+        DriverField(key="bolt_count", label="Mount Bolts", min=2, max=8, step=1, default=4, unit="bolts"),
+    ]
+    return AssemblySpec(
+        assembly_id="electric_motor",
+        title=f"Industrial BLDC / Stepper Motor (Frame Ø{fd:.0f}mm, Ø{sd:.0f}mm Shaft)",
+        department="Mechanical",
+        description="Finned electric motor with end-bells, bolted mounting faceplate, terminal box & rotating shaft.",
+        master_drivers=d,
+        driver_schema=driver_schema,
+        explode_factor=exp,
+        drive_angle_deg=drive_angle_deg,
+        parts=parts,
+        joints=joints,
+    )
+
+
+def build_parametric_screw(
+    drivers: Optional[Dict[str, Any]] = None,
+    part_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+    explode_factor: float = 0.0,
+    drive_angle_deg: float = 0.0,
+    visibility: Optional[Dict[str, bool]] = None,
+) -> AssemblySpec:
+    d: Dict[str, Any] = {
+        "nominal_size_mm": 8.0,
+        "screw_length_mm": 40.0,
+        "include_nut": True,
+    }
+    if drivers:
+        d.update(drivers)
+    vis = visibility or {}
+
+    nom = float(d["nominal_size_mm"])
+    inc_nut = bool(d.get("include_nut", True))
+    min_len = max(12.0, nom * 2.2) if inc_nut else 12.0
+    slen = max(min_len, min(120.0, float(d["screw_length_mm"])))
+    exp = max(0.0, min(1.0, float(explode_factor)))
+
+    iso_map = {
+        4: ("M4-0.7", 4.0, 9.0, 1.0),
+        5: ("M5-0.8", 5.0, 10.0, 1.0),
+        6: ("M6-1", 6.0, 12.0, 1.6),
+        8: ("M8-1.25", 8.0, 16.0, 1.6),
+        10: ("M10-1.5", 10.0, 20.0, 2.0),
+        12: ("M12-1.75", 12.0, 24.0, 2.5),
+        16: ("M16-2", 16.0, 30.0, 3.0),
+    }
+    closest = min(iso_map.keys(), key=lambda k: abs(k - nom))
+    size_str, nom_d, wash_od, wash_h = iso_map[closest]
+
+    parts = [
+        PartSpec(
+            part_id="01_iso_screw",
+            name=f"ISO 4762 {size_str} × {slen:.0f}mm Socket Cap Screw",
+            role="fastener_array",
+            shape_type="iso_screw_single",
+            params={"nominal_mm": nom_d, "length_mm": slen},
+            origin_mm=[0.0, 0.0, 0.0],
+            material="Structural Steel A36",
+            appearance=_mat("Structural Steel A36")["fusion_appearance"],
+            color_rgb=[148, 163, 184],
+            visible=vis.get("01_iso_screw", True),
+            standard_part=StandardHardwareSpec(family="SocketHeadCapScrew", standard="iso4762", size=size_str, length_mm=slen),
+        )
+    ]
+    joints: List[JointSpec] = []
+    if inc_nut:
+        parts.append(
+            PartSpec(
+                part_id="02_flat_washer",
+                name=f"ISO 7089 M{closest} Flat Washer",
+                role="washer",
+                shape_type="hollow_ring",
+                params={"od_mm": wash_od, "id_mm": nom_d + 0.8, "height_mm": wash_h},
+                origin_mm=[0.0, 0.0, -slen * 0.34 - exp * 12.0],
+                material="Copper C110",
+                appearance=_mat("Copper C110")["fusion_appearance"],
+                color_rgb=[245, 158, 11],
+                visible=vis.get("02_flat_washer", True),
+            )
+        )
+        parts.append(
+            PartSpec(
+                part_id="03_hex_nut",
+                name=f"ISO 4032 {size_str} Hex Nut",
+                role="nut_array",
+                shape_type="iso_nut_single",
+                params={"nominal_mm": nom_d},
+                origin_mm=[0.0, 0.0, -slen + 1.5 - exp * 25.0],
+                material="Structural Steel A36",
+                appearance=_mat("Structural Steel A36")["fusion_appearance"],
+                color_rgb=[56, 189, 248],
+                visible=vis.get("03_hex_nut", True),
+                standard_part=StandardHardwareSpec(family="HexNut", standard="iso4032", size=size_str, length_mm=nom_d * 0.8),
+            )
+        )
+        joints.append(JointSpec(joint_id="j_screw_washer", parent_part_id="01_iso_screw", child_part_id="02_flat_washer", joint_type="rigid"))
+        joints.append(JointSpec(joint_id="j_screw_nut", parent_part_id="01_iso_screw", child_part_id="03_hex_nut", joint_type="rigid"))
+
+    driver_schema = [
+        DriverField(key="nominal_size_mm", label="Thread Size (M)", min=4, max=16, step=2, default=8, unit="mm"),
+        DriverField(key="screw_length_mm", label="Shank Length", min=16, max=100, step=5, default=40, unit="mm"),
+    ]
+    return AssemblySpec(
+        assembly_id="parametric_screw",
+        title=f"ISO Metric {size_str} × {slen:.0f}mm Fastener Assembly",
+        department="Mechanical",
+        description="Standardized ISO 4762 socket-head cap screw with matched flat washer & ISO 4032 hex nut.",
+        master_drivers=d,
+        driver_schema=driver_schema,
+        explode_factor=exp,
+        drive_angle_deg=drive_angle_deg,
+        parts=parts,
+        joints=joints,
+    )
+
+
+def build_naca_wing_assembly(
+    drivers: Optional[Dict[str, Any]] = None,
+    part_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+    explode_factor: float = 0.0,
+    drive_angle_deg: float = 0.0,
+    visibility: Optional[Dict[str, bool]] = None,
+) -> AssemblySpec:
+    d: Dict[str, Any] = {
+        "naca_code": "2412",
+        "wingspan_mm": 640.0,
+        "root_chord_mm": 160.0,
+        "tip_chord_mm": 96.0,
+        "sweep_deg": 12.0,
+        "airspeed_ms": 28.0,
+        "aoa_deg": 5.0,
+        "altitude_m": 500.0,
+    }
+    if drivers:
+        d.update(drivers)
+    vis = visibility or {}
+
+    naca = str(d.get("naca_code", "2412"))
+    span = max(200.0, float(d["wingspan_mm"]))
+    cr = max(60.0, float(d["root_chord_mm"]))
+    ct = max(35.0, min(cr, float(d["tip_chord_mm"])))
+    sweep = max(0.0, min(40.0, float(d["sweep_deg"])))
+    semi_span = span / 2.0
+    sweep_mm = semi_span * math.tan(math.radians(sweep))
+    exp = max(0.0, min(1.0, float(explode_factor)))
+
+    aero = compute_wing_aerodynamics(
+        naca_code=naca,
+        wingspan_mm=span,
+        root_chord_mm=cr,
+        tip_chord_mm=ct,
+        sweep_deg=sweep,
+        airspeed_ms=float(d.get("airspeed_ms", 28.0)),
+        altitude_m=float(d.get("altitude_m", 500.0)),
+        aoa_deg=float(d.get("aoa_deg", 5.0)),
+    )
+    d["aero_physics"] = aero
+    spar_d = aero["recommended_spar_mm"]
+
+    parts = [
+        PartSpec(
+            part_id="01_center_wing_carrythrough",
+            name=f"Center Fuselage Carry-Through Spar Box (Ø{spar_d:.1f}mm)",
+            role="spar_box",
+            shape_type="box_solid",
+            params={"width_mm": cr * 0.45, "length_mm": 22.0, "depth_mm": max(14.0, spar_d * 1.4)},
+            origin_mm=[0.0, 0.0, -max(7.0, spar_d * 0.7)],
+            material="Titanium Ti-6Al-4V",
+            appearance=_mat("Titanium Ti-6Al-4V")["fusion_appearance"],
+            color_rgb=[245, 158, 11],
+            visible=vis.get("01_center_wing_carrythrough", True),
+        ),
+        PartSpec(
+            part_id="02_starboard_naca_wing",
+            name=f"Starboard Lofted NACA {naca} Wing",
+            role="wing",
+            shape_type="naca_airfoil_wing",
+            params={"naca_code": naca, "root_chord_mm": cr, "tip_chord_mm": ct, "semi_span_mm": semi_span, "sweep_mm": sweep_mm, "side": 1.0},
+            origin_mm=[0.0, 12.0 + exp * 22.0, 0.0],
+            material="Aluminum 6061-T6",
+            appearance=_mat("Aluminum 6061-T6")["fusion_appearance"],
+            color_rgb=[56, 189, 248],
+            visible=vis.get("02_starboard_naca_wing", True),
+        ),
+        PartSpec(
+            part_id="03_port_naca_wing",
+            name=f"Port Lofted NACA {naca} Wing",
+            role="wing",
+            shape_type="naca_airfoil_wing",
+            params={"naca_code": naca, "root_chord_mm": cr, "tip_chord_mm": ct, "semi_span_mm": semi_span, "sweep_mm": sweep_mm, "side": -1.0},
+            origin_mm=[0.0, -12.0 - exp * 22.0, 0.0],
+            material="Aluminum 6061-T6",
+            appearance=_mat("Aluminum 6061-T6")["fusion_appearance"],
+            color_rgb=[56, 189, 248],
+            visible=vis.get("03_port_naca_wing", True),
+        ),
+    ]
+    joints = [
+        JointSpec(joint_id="j_root_stbd", parent_part_id="01_center_wing_carrythrough", child_part_id="02_starboard_naca_wing", joint_type="rigid"),
+        JointSpec(joint_id="j_root_port", parent_part_id="01_center_wing_carrythrough", child_part_id="03_port_naca_wing", joint_type="rigid"),
+    ]
+    driver_schema = [
+        DriverField(key="wingspan_mm", label="Wingspan", min=260, max=1200, step=20, default=640, unit="mm"),
+        DriverField(key="root_chord_mm", label="Root Chord", min=80, max=260, step=10, default=160, unit="mm"),
+        DriverField(key="sweep_deg", label="LE Sweep", min=0, max=35, step=2, default=12, unit="°"),
+        DriverField(key="aoa_deg", label="Angle of Attack", min=-2, max=14, step=1, default=5, unit="°"),
+    ]
+    return AssemblySpec(
+        assembly_id="naca_wing_assembly",
+        title=f"Swept NACA {naca} Tapered Wing (Span {span:.0f}mm, L/D {aero['lift_to_drag']})",
+        department="Aeronautical",
+        description="Lofted NACA 4-digit aerodynamic wing coupled with Prandtl lifting-line physics & spar sizing.",
+        master_drivers=d,
+        driver_schema=driver_schema,
+        explode_factor=exp,
+        drive_angle_deg=drive_angle_deg,
+        parts=parts,
+        joints=joints,
+    )
+
+
+def build_fixed_wing_uav(
+    drivers: Optional[Dict[str, Any]] = None,
+    part_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+    explode_factor: float = 0.0,
+    drive_angle_deg: float = 0.0,
+    visibility: Optional[Dict[str, bool]] = None,
+) -> AssemblySpec:
+    d: Dict[str, Any] = {
+        "naca_code": "2412",
+        "wingspan_mm": 720.0,
+        "root_chord_mm": 135.0,
+        "tip_chord_mm": 85.0,
+        "fuselage_length_mm": 480.0,
+        "sweep_deg": 8.0,
+        "airspeed_ms": 26.0,
+        "aoa_deg": 4.5,
+    }
+    if drivers:
+        d.update(drivers)
+    vis = visibility or {}
+
+    naca = str(d.get("naca_code", "2412"))
+    span = max(320.0, float(d["wingspan_mm"]))
+    cr = max(70.0, float(d["root_chord_mm"]))
+    ct = max(40.0, min(cr, float(d["tip_chord_mm"])))
+    fl = max(260.0, float(d["fuselage_length_mm"]))
+    sweep = max(0.0, min(30.0, float(d["sweep_deg"])))
+    fuse_r = max(24.0, fl * 0.068)
+    semi_span = max(80.0, span / 2.0 - fuse_r - 1.0)
+    sweep_mm = semi_span * math.tan(math.radians(sweep))
+    exp = max(0.0, min(1.0, float(explode_factor)))
+
+    aero = compute_wing_aerodynamics(
+        naca_code=naca,
+        wingspan_mm=span,
+        root_chord_mm=cr,
+        tip_chord_mm=ct,
+        sweep_deg=sweep,
+        airspeed_ms=float(d.get("airspeed_ms", 26.0)),
+        aoa_deg=float(d.get("aoa_deg", 4.5)),
+    )
+    d["aero_physics"] = aero
+
+    parts = [
+        PartSpec(
+            part_id="01_uav_fuselage",
+            name=f"Streamlined UAV Fuselage ({fl:.0f}mm)",
+            role="fuselage",
+            shape_type="uav_fuselage",
+            params={"length_mm": fl, "radius_mm": fuse_r},
+            origin_mm=[0.0, 0.0, 0.0],
+            material="Aluminum 6061-T6",
+            appearance=_mat("Aluminum 6061-T6")["fusion_appearance"],
+            color_rgb=[226, 232, 240],
+            visible=vis.get("01_uav_fuselage", True),
+        ),
+        PartSpec(
+            part_id="02_wing_starboard",
+            name=f"Starboard NACA {naca} Main Wing",
+            role="wing",
+            shape_type="naca_airfoil_wing",
+            params={"naca_code": naca, "root_chord_mm": cr, "tip_chord_mm": ct, "semi_span_mm": semi_span, "sweep_mm": sweep_mm, "side": 1.0},
+            origin_mm=[-fl * 0.06, fuse_r + 1.0 + exp * 24.0, 2.0],
+            material="Aluminum 6061-T6",
+            appearance=_mat("Aluminum 6061-T6")["fusion_appearance"],
+            color_rgb=[56, 189, 248],
+            visible=vis.get("02_wing_starboard", True),
+        ),
+        PartSpec(
+            part_id="03_wing_port",
+            name=f"Port NACA {naca} Main Wing",
+            role="wing",
+            shape_type="naca_airfoil_wing",
+            params={"naca_code": naca, "root_chord_mm": cr, "tip_chord_mm": ct, "semi_span_mm": semi_span, "sweep_mm": sweep_mm, "side": -1.0},
+            origin_mm=[-fl * 0.06, -(fuse_r + 1.0 + exp * 24.0), 2.0],
+            material="Aluminum 6061-T6",
+            appearance=_mat("Aluminum 6061-T6")["fusion_appearance"],
+            color_rgb=[56, 189, 248],
+            visible=vis.get("03_wing_port", True),
+        ),
+        PartSpec(
+            part_id="04_h_tail",
+            name="Horizontal NACA 0012 Tail Stabilizer",
+            role="tail",
+            shape_type="box_solid",
+            params={"width_mm": cr * 0.55, "length_mm": span * 0.34, "depth_mm": 6.0},
+            origin_mm=[fl * 0.42, 0.0, fuse_r * 0.65 + exp * 18.0],
+            material="Titanium Ti-6Al-4V",
+            appearance=_mat("Titanium Ti-6Al-4V")["fusion_appearance"],
+            color_rgb=[16, 185, 129],
+            visible=vis.get("04_h_tail", True),
+        ),
+        PartSpec(
+            part_id="05_v_tail",
+            name="Vertical Tail Fin Stabilizer",
+            role="v_tail",
+            shape_type="box_solid",
+            params={"width_mm": cr * 0.50, "length_mm": 6.0, "depth_mm": span * 0.14},
+            origin_mm=[fl * 0.42, 0.0, fuse_r * 0.65 + 7.0 + exp * 28.0],
+            material="Titanium Ti-6Al-4V",
+            appearance=_mat("Titanium Ti-6Al-4V")["fusion_appearance"],
+            color_rgb=[245, 158, 11],
+            visible=vis.get("05_v_tail", True),
+        ),
+        PartSpec(
+            part_id="06_nose_propeller",
+            name="2-Blade Nose Propeller",
+            role="propeller",
+            shape_type="fan_blade_array",
+            params={"blade_count": 2, "hub_diameter_mm": 18.0, "rotor_diameter_mm": max(110.0, span * 0.22), "pitch_angle_deg": 22.0, "blade_chord_mm": 14.0, "blade_thickness_mm": 3.0},
+            origin_mm=[-fl * 0.50 - 8.0 - exp * 25.0, 0.0, 0.0],
+            rotation_deg=[drive_angle_deg, -90.0, 0.0],
+            material="Copper C110",
+            appearance=_mat("Copper C110")["fusion_appearance"],
+            color_rgb=[245, 158, 11],
+            visible=vis.get("06_nose_propeller", True),
+        ),
+    ]
+    joints = [
+        JointSpec(joint_id="j_fuse_stbd", parent_part_id="01_uav_fuselage", child_part_id="02_wing_starboard", joint_type="rigid"),
+        JointSpec(joint_id="j_fuse_port", parent_part_id="01_uav_fuselage", child_part_id="03_wing_port", joint_type="rigid"),
+        JointSpec(joint_id="j_fuse_htail", parent_part_id="01_uav_fuselage", child_part_id="04_h_tail", joint_type="rigid"),
+        JointSpec(joint_id="j_fuse_vtail", parent_part_id="04_h_tail", child_part_id="05_v_tail", joint_type="rigid"),
+        JointSpec(joint_id="j_fuse_prop", parent_part_id="01_uav_fuselage", child_part_id="06_nose_propeller", joint_type="revolute", axis=[1.0, 0.0, 0.0], drive_angle_deg=drive_angle_deg),
+    ]
+    driver_schema = [
+        DriverField(key="wingspan_mm", label="Wingspan", min=360, max=1200, step=20, default=720, unit="mm"),
+        DriverField(key="fuselage_length_mm", label="Fuselage Length", min=280, max=750, step=20, default=480, unit="mm"),
+        DriverField(key="airspeed_ms", label="Cruise Speed", min=12, max=60, step=2, default=26, unit="m/s"),
+        DriverField(key="aoa_deg", label="Angle of Attack", min=-2, max=14, step=1, default=4.5, unit="°"),
+    ]
+    return AssemblySpec(
+        assembly_id="fixed_wing_uav",
+        title=f"Fixed-Wing UAV (NACA {naca}, Span {span:.0f}mm, L/D {aero['lift_to_drag']})",
+        department="Aeronautical",
+        description="Complete fixed-wing UAV aircraft with lofted NACA wings, empennage, fuselage & nose prop.",
+        master_drivers=d,
+        driver_schema=driver_schema,
+        explode_factor=exp,
+        drive_angle_deg=drive_angle_deg,
+        parts=parts,
+        joints=joints,
+    )
+
+
 def _builder_stub_meta() -> Dict[str, Callable[..., AssemblySpec]]:
     return {
         "flanged_shaft_coupling": build_flanged_shaft_coupling,
@@ -1354,11 +2184,26 @@ def _builder_stub_meta() -> Dict[str, Callable[..., AssemblySpec]]:
 
 CATALOG_BUILDERS: Dict[str, Callable[..., AssemblySpec]] = _builder_stub_meta()
 
+EXTENDED_CATALOG_BUILDERS: Dict[str, Callable[..., AssemblySpec]] = {
+    "planetary_rover": build_planetary_rover,
+    "aerospace_rocket": build_aerospace_rocket,
+    "electric_motor": build_electric_motor,
+    "parametric_screw": build_parametric_screw,
+    "naca_wing_assembly": build_naca_wing_assembly,
+    "fixed_wing_uav": build_fixed_wing_uav,
+}
 
-def list_catalog_metadata() -> List[Dict[str, Any]]:
-    """Return compact metadata + driver schemas for all 12 department assemblies."""
+ALL_CATALOG_BUILDERS: Dict[str, Callable[..., AssemblySpec]] = {
+    **CATALOG_BUILDERS,
+    **EXTENDED_CATALOG_BUILDERS,
+}
+
+
+def list_catalog_metadata(include_extended: bool = False) -> List[Dict[str, Any]]:
+    """Return compact metadata + driver schemas for core 12 (or all extended) department assemblies."""
     items: List[Dict[str, Any]] = []
-    for asm_id, fn in CATALOG_BUILDERS.items():
+    source = ALL_CATALOG_BUILDERS if include_extended else CATALOG_BUILDERS
+    for asm_id, fn in source.items():
         spec = fn()
         items.append({
             "assembly_id": spec.assembly_id,

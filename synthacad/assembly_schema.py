@@ -117,9 +117,19 @@ def resolve_coupled_assembly(
     drive_angle_deg: float = 0.0,
     visibility: Optional[Dict[str, bool]] = None,
 ) -> AssemblySpec:
-    from .catalog import CATALOG_BUILDERS
+    from .catalog import ALL_CATALOG_BUILDERS, CATALOG_BUILDERS
+    from .civil_planner import build_civil_floorplan_assembly
 
-    builder = CATALOG_BUILDERS.get(assembly_id)
+    if assembly_id == "civil_floorplan":
+        return build_civil_floorplan_assembly(
+            drivers=drivers,
+            part_overrides=part_overrides,
+            explode_factor=explode_factor,
+            drive_angle_deg=drive_angle_deg,
+            visibility=visibility,
+        )
+
+    builder = ALL_CATALOG_BUILDERS.get(assembly_id)
     if builder is None:
         builder = CATALOG_BUILDERS["flanged_shaft_coupling"]
     return builder(

@@ -1,0 +1,23 @@
+# SynthaCAD v4.5 Core Web & API Server
+fastapi>=0.115.0
+uvicorn>=0.30.0
+pydantic>=2.7.0
+httpx>=0.27.0
+
+# 2D & 3D CAD Kernels
+shapely>=2.0.4
+build123d>=0.7.0
+bd-warehouse>=0.2.0
+
+# Civil BIM (IFC4 + buildingSMART IDS)
+ifcopenshell>=0.8.0
+ifctester>=0.8.0
+
+# CAE / FEA Meshing, Sparse Solvers & Numerics
+gmsh>=4.12.0
+numpy>=1.26.0
+scipy>=1.12.0
+
+# Studio Render, Blueprints & Testing
+pillow>=10.3.0
+pytest>=8.0.0

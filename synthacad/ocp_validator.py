@@ -10,6 +10,7 @@ from bd_warehouse.bearing import SingleRowDeepGrooveBallBearing
 from bd_warehouse.fastener import HexNut, SocketHeadCapScrew
 from bd_warehouse.gear import SpurGear
 
+from .aero_physics import naca4_coordinates
 from .assembly_schema import AssemblySpec, PartSpec
 from .config import EXPORTS_DIR, MATERIAL_CATALOG
 
@@ -302,7 +303,17 @@ def build_part_solid(part: PartSpec) -> b3d.Shape:
         chord = float(p.get("blade_chord_mm", 18.0))
         b_thk = float(p.get("blade_thickness_mm", 3.0))
         blade_span = max(8.0, (r_dia - hub_d) / 2.0 - 0.5)
-        blade_shape = b3d.Box(blade_span, chord, b_thk)
+        naca_pts = naca4_coordinates("2412", chord_mm=chord, num_pts=14, center_chord=True)
+        # Scale thickness slightly so small impeller blades stay robustly manifold
+        scale_t = max(1.0, b_thk / (0.12 * chord))
+        scaled_pts = [(x, y * scale_t) for x, y in naca_pts]
+        with b3d.BuildPart() as bp_blade:
+            with b3d.BuildSketch(b3d.Plane.YZ):
+                with b3d.BuildLine():
+                    b3d.Polyline(*scaled_pts, close=True)
+                b3d.make_face()
+            b3d.extrude(amount=blade_span / 2.0, both=True)
+        blade_shape = bp_blade.part
         rotated = b3d.Pos((hub_d / 2.0) + blade_span / 2.0 + 0.25, 0.0, 0.0) * b3d.Rot(pitch, 0.0, 0.0) * blade_shape
         return b3d.Compound(children=[b3d.Rot(0.0, 0.0, 360.0 * i / cnt) * rotated for i in range(cnt)])
 
@@ -311,14 +322,17 @@ def build_part_solid(part: PartSpec) -> b3d.Shape:
         chord = float(p.get("chord_mm", 120.0))
         ribs = max(2, int(p.get("rib_count", 5)))
         rib_t = float(p.get("rib_thickness_mm", 5.0))
+        naca_code = str(p.get("naca_code", "2412"))
         fx = float(p.get("front_spar_x", -chord * 0.22))
         rx = float(p.get("rear_spar_x", chord * 0.22))
         fb = float(p.get("front_bore_mm", 10.3))
         rb = float(p.get("rear_bore_mm", 8.3))
-        rib_h = chord * 0.22
+        airfoil_pts = naca4_coordinates(naca_code, chord_mm=chord, num_pts=20, center_chord=True)
         with b3d.BuildPart() as bp:
             with b3d.BuildSketch():
-                b3d.SlotOverall(width=chord, height=rib_h)
+                with b3d.BuildLine():
+                    b3d.Polyline(*airfoil_pts, close=True)
+                b3d.make_face()
             b3d.extrude(amount=rib_t)
             with b3d.Locations((fx, 0.0, 0.0)):
                 b3d.Cylinder(radius=fb / 2.0, height=rib_t, align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN), mode=b3d.Mode.SUBTRACT)
@@ -650,6 +664,205 @@ def build_part_solid(part: PartSpec) -> b3d.Shape:
             _tube_between((hx - 20.0, -hb_w / 2.0, hz + 18.0), (hx - 20.0, hb_w / 2.0, hz + 18.0), 12.0),
         ]
         return b3d.Compound(children=parts_out)
+
+    if st == "naca_airfoil_wing":
+        naca_code = str(p.get("naca_code", "2412"))
+        cr = max(30.0, float(p.get("root_chord_mm", 160.0)))
+        ct = max(20.0, float(p.get("tip_chord_mm", 96.0)))
+        semi_span = max(30.0, float(p.get("semi_span_mm", 320.0)))
+        sweep_mm = float(p.get("sweep_mm", 40.0))
+        side = 1.0 if float(p.get("side", 1.0)) >= 0 else -1.0
+        root_pts = naca4_coordinates(naca_code, chord_mm=cr, num_pts=20, center_chord=True)
+        tip_pts = [(x + sweep_mm, z) for x, z in naca4_coordinates(naca_code, chord_mm=ct, num_pts=20, center_chord=True)]
+        # Explicit planes guarantee local (X, Y) = (World +X, World +Z) while side=+1/+Y extends outward on starboard and side=-1/-Y on port
+        p_root = b3d.Plane(origin=(0.0, 0.0, 0.0), x_dir=(1.0, 0.0, 0.0), z_dir=(0.0, -1.0, 0.0))
+        p_tip = b3d.Plane(origin=(0.0, side * semi_span, 0.0), x_dir=(1.0, 0.0, 0.0), z_dir=(0.0, -1.0, 0.0))
+        with b3d.BuildPart() as bp:
+            with b3d.BuildSketch(p_root):
+                with b3d.BuildLine():
+                    b3d.Polyline(*root_pts, close=True)
+                b3d.make_face()
+            with b3d.BuildSketch(p_tip):
+                with b3d.BuildLine():
+                    b3d.Polyline(*tip_pts, close=True)
+                b3d.make_face()
+            b3d.loft()
+        return bp.part
+
+    if st == "uav_fuselage":
+        length = max(160.0, float(p.get("length_mm", 480.0)))
+        rad = max(14.0, float(p.get("radius_mm", 32.0)))
+        stations = [
+            (-0.50 * length, max(5.0, rad * 0.25)),
+            (-0.28 * length, rad * 0.85),
+            (-0.04 * length, rad),
+            (0.22 * length, rad * 0.72),
+            (0.50 * length, max(6.0, rad * 0.28)),
+        ]
+        with b3d.BuildPart() as bp:
+            for x_pos, r_st in stations:
+                with b3d.BuildSketch(b3d.Plane.YZ.offset(x_pos)):
+                    b3d.Circle(r_st)
+            b3d.loft()
+        return bp.part
+
+    if st == "rocket_nozzle_bell":
+        r_th = max(4.0, float(p.get("throat_dia_mm", 19.0)) / 2.0)
+        r_ex = max(r_th + 4.0, float(p.get("exit_dia_mm", 50.0)) / 2.0)
+        h = max(18.0, float(p.get("height_mm", 52.0)))
+        r_in = r_th * 1.45
+        prof_pts = [
+            (r_ex * 0.88, 0.0),
+            (r_ex, 0.0),
+            (r_th + (r_ex - r_th) * 0.45, h * 0.45),
+            (r_th + 2.5, h * 0.78),
+            (r_in + 2.5, h),
+            (r_in, h),
+            (r_th, h * 0.78),
+            (r_th + (r_ex - r_th) * 0.35, h * 0.45),
+        ]
+        with b3d.BuildPart() as bp:
+            with b3d.BuildSketch(b3d.Plane.XZ):
+                with b3d.BuildLine():
+                    b3d.Polyline(*prof_pts, close=True)
+                b3d.make_face()
+            b3d.revolve(axis=b3d.Axis.Z)
+        return _shift_to_z_min(bp.part, 0.0)
+
+    if st == "delta_fin_array":
+        r_body = max(10.0, float(p.get("body_radius_mm", 40.5)))
+        n_fins = max(3, min(6, int(p.get("fin_count", 4))))
+        span = max(15.0, float(p.get("fin_span_mm", 52.0)))
+        chord = max(25.0, float(p.get("fin_chord_mm", 95.0)))
+        thk = max(2.0, float(p.get("fin_thickness_mm", 4.0)))
+        fin_pts = [
+            (r_body, 0.0),
+            (r_body, chord),
+            (r_body + span, chord * 0.40),
+            (r_body + span, 0.0),
+        ]
+        with b3d.BuildPart() as bp_fin:
+            with b3d.BuildSketch(b3d.Plane.XZ):
+                with b3d.BuildLine():
+                    b3d.Polyline(*fin_pts, close=True)
+                b3d.make_face()
+            b3d.extrude(amount=thk / 2.0, both=True)
+        one_fin = bp_fin.part
+        return b3d.Compound(children=[b3d.Rot(0.0, 0.0, 360.0 * i / n_fins) * one_fin for i in range(n_fins)])
+
+    if st == "finned_motor_housing":
+        dia = max(24.0, float(p.get("diameter_mm", 86.0)))
+        length = max(20.0, float(p.get("length_mm", 96.0)))
+        fins = max(6, min(24, int(p.get("fin_count", 16))))
+        fin_h = max(2.0, float(p.get("fin_height_mm", 4.5)))
+        r_outer = dia / 2.0
+        with b3d.BuildPart() as bp:
+            b3d.Cylinder(radius=r_outer, height=length, align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN))
+            with b3d.PolarLocations(radius=r_outer + fin_h / 2.0 - 0.5, count=fins):
+                b3d.Box(fin_h + 1.0, 2.5, length * 0.90, align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN))
+        return bp.part
+
+    if st == "rover_axle_array":
+        cw = float(p.get("chassis_width_mm", 160.0))
+        cl = float(p.get("chassis_length_mm", 240.0))
+        wc = 4 if int(p.get("wheel_count", 6)) <= 4 else 6
+        gap = float(p.get("arm_gap_mm", 18.0))
+        axle_r = max(2.5, float(p.get("axle_radius_mm", 6.0)))
+        ys = [cl * 0.38, 0.0, -cl * 0.38] if wc == 6 else [cl * 0.38, -cl * 0.38]
+        ax_len = max(6.0, gap - 1.0)
+        axles: List[b3d.Shape] = []
+        for side in (-1.0, 1.0):
+            ax_x = side * (cw / 2.0 + gap / 2.0)
+            for yp in ys:
+                bar = b3d.Rot(0.0, 90.0, 0.0) * b3d.Cylinder(
+                    radius=axle_r, height=ax_len, align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.CENTER)
+                )
+                axles.append(b3d.Pos(ax_x, yp, 0.0) * bar)
+        return b3d.Compound(children=axles)
+
+    if st == "rover_wheel_array":
+        cw = float(p.get("chassis_width_mm", 160.0))
+        cl = float(p.get("chassis_length_mm", 240.0))
+        wc = 4 if int(p.get("wheel_count", 6)) <= 4 else 6
+        wd = max(24.0, float(p.get("wheel_diameter_mm", 65.0)))
+        ww = max(12.0, float(p.get("wheel_width_mm", 28.0)))
+        gap = float(p.get("arm_gap_mm", 18.0))
+        wr = wd / 2.0
+        ys = [cl * 0.38, 0.0, -cl * 0.38] if wc == 6 else [cl * 0.38, -cl * 0.38]
+        wheels: List[b3d.Shape] = []
+        for side in (-1.0, 1.0):
+            wx = side * (cw / 2.0 + gap + ww / 2.0)
+            for yp in ys:
+                with b3d.BuildPart() as bp_w:
+                    b3d.Cylinder(radius=wr, height=ww, align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.CENTER))
+                    with b3d.Locations((0.0, 0.0, side * (ww / 2.0 + 1.5))):
+                        b3d.Cylinder(
+                            radius=wr * 0.46, height=3.0, align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.CENTER)
+                        )
+                wheels.append(b3d.Pos(wx, yp, 0.0) * b3d.Rot(0.0, 90.0, 0.0) * bp_w.part)
+        return b3d.Compound(children=wheels)
+
+    if st == "iso_screw_single":
+        spec = part.standard_part
+        size_str = spec.size if spec else "M8-1.25"
+        s_len = float(spec.length_mm if spec else p.get("length_mm", 40.0))
+        ftype = spec.standard if (spec and spec.standard in SocketHeadCapScrew.types()) else "iso4762"
+        avail = list(SocketHeadCapScrew.sizes(ftype))
+        if size_str not in avail:
+            prefix = size_str.split("-")[0] + "-"
+            size_str = next((s for s in avail if s.startswith(prefix)), "M8-1.25")
+        return SocketHeadCapScrew(size=size_str, length=s_len, fastener_type=ftype, simple=True)
+
+    if st == "iso_nut_single":
+        spec = part.standard_part
+        size_str = spec.size if spec else "M8-1.25"
+        ftype = spec.standard if (spec and spec.standard in HexNut.types()) else "iso4032"
+        avail = list(HexNut.sizes(ftype))
+        if size_str not in avail:
+            prefix = size_str.split("-")[0] + "-"
+            size_str = next((s for s in avail if s.startswith(prefix)), "M8-1.25")
+        return _shift_to_z_min(HexNut(size=size_str, fastener_type=ftype, simple=True), 0.0)
+
+    if st == "civil_floor_walls":
+        w = max(2000.0, float(p.get("width_mm", 8000.0)))
+        d = max(2000.0, float(p.get("depth_mm", 6000.0)))
+        h = max(1500.0, float(p.get("height_mm", 3000.0)))
+        wt = max(120.0, float(p.get("wall_t_mm", 200.0)))
+        eff_h = max(1200.0, h - 6.0)
+        f_door = bool(p.get("front_door", True))
+        b_door = bool(p.get("back_door", False))
+        wins = max(0, min(4, int(p.get("windows_per_wall", 2))))
+        op = _house_wall_openings(w, d, eff_h, wt, f_door, b_door, wins)
+        with b3d.BuildPart() as bp_shell:
+            b3d.Box(w, d, eff_h, align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN))
+            with b3d.Locations((0.0, 0.0, -10.0)):
+                b3d.Box(w - 2.0 * wt, d - 2.0 * wt, eff_h + 20.0, align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN), mode=b3d.Mode.SUBTRACT)
+            if f_door:
+                with b3d.Locations((0.0, -d / 2.0 + wt / 2.0, -5.0)):
+                    b3d.Box(op["door_w"], wt + 40.0, op["door_h"] + 5.0, align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN), mode=b3d.Mode.SUBTRACT)
+            if b_door:
+                with b3d.Locations((0.0, d / 2.0 - wt / 2.0, -5.0)):
+                    b3d.Box(op["door_w"], wt + 40.0, op["door_h"] + 5.0, align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN), mode=b3d.Mode.SUBTRACT)
+            front_locs = [(wx, -d / 2.0 + wt / 2.0, op["win_z"]) for wx in op["front_x"]]
+            back_locs = [(wx, d / 2.0 - wt / 2.0, op["win_z"]) for wx in op["back_x"]]
+            if front_locs or back_locs:
+                with b3d.Locations(*(front_locs + back_locs)):
+                    b3d.Box(op["win_w"], wt + 40.0, op["win_h"], align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN), mode=b3d.Mode.SUBTRACT)
+            side_locs = [(-w / 2.0 + wt / 2.0, wy, op["win_z"]) for wy in op["side_y"]] + [(w / 2.0 - wt / 2.0, wy, op["win_z"]) for wy in op["side_y"]]
+            if side_locs:
+                with b3d.Locations(*side_locs):
+                    b3d.Box(wt + 40.0, op["win_w"], op["win_h"], align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN), mode=b3d.Mode.SUBTRACT)
+        solids: List[b3d.Shape] = [bp_shell.part]
+        part_h = max(1000.0, eff_h * 0.92)
+        for seg in p.get("partitions") or []:
+            x1, y1, x2, y2 = float(seg["x1"]), float(seg["y1"]), float(seg["x2"]), float(seg["y2"])
+            sw = abs(x2 - x1)
+            sd = abs(y2 - y1)
+            if sw > 20.0 and sd > 20.0:
+                cx_s = 0.5 * (x1 + x2)
+                cy_s = 0.5 * (y1 + y2)
+                solids.append(b3d.Pos(cx_s, cy_s, 0.0) * b3d.Box(sw, sd, part_h, align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN)))
+        return b3d.Compound(children=solids)
 
     raise ValueError(f"Unsupported shape_type '{part.shape_type}' for OpenCASCADE builder.")
 

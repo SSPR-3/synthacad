@@ -179,7 +179,15 @@ def _build_native_part_in_comp(comp, shape_type: str, params: dict):
     hole_r = (bore_mm / 2.0) / 10.0
     fillet_r = fillet_mm / 10.0
 
-    sketch = comp.sketches.add(comp.xYConstructionPlane)
+    ox, oy, oz = [float(v) / 10.0 for v in params.get("_origin_mm", [0.0, 0.0, 0.0])]
+    base_plane = comp.xYConstructionPlane
+    if abs(oz) > 1e-4:
+        planes = comp.constructionPlanes
+        p_in = planes.createInput()
+        p_in.setByOffset(comp.xYConstructionPlane, adsk.core.ValueInput.createByReal(oz))
+        base_plane = planes.add(p_in)
+
+    sketch = comp.sketches.add(base_plane)
     lines = sketch.sketchCurves.sketchLines
     circles = sketch.sketchCurves.sketchCircles
     st = shape_type.lower()
@@ -224,12 +232,40 @@ def _build_native_part_in_comp(comp, shape_type: str, params: dict):
                 adsk.core.Point3D.create(sx - slot_w / 2.0, -slot_l / 2.0, 0),
                 adsk.core.Point3D.create(sx + slot_w / 2.0, slot_l / 2.0, 0),
             )
+    elif st == "box_solid":
+        lines.addTwoPointRectangle(
+            adsk.core.Point3D.create(ox - w / 2.0, oy - h / 2.0, 0),
+            adsk.core.Point3D.create(ox + w / 2.0, oy + h / 2.0, 0),
+        )
+    elif st == "hollow_ring":
+        od_r = float(params.get("od_mm", w_mm)) / 20.0
+        id_r = float(params.get("id_mm", w_mm * 0.6)) / 20.0
+        depth = float(params.get("height_mm", d_mm)) / 10.0
+        circles.addByCenterRadius(adsk.core.Point3D.create(ox, oy, 0), od_r)
+        if 0 < id_r < od_r:
+            circles.addByCenterRadius(adsk.core.Point3D.create(ox, oy, 0), id_r)
+    elif st == "civil_floor_walls":
+        wt = max(1.2, float(params.get("wall_t_mm", 200.0)) / 10.0)
+        d_cm = float(params.get("depth_mm", l_mm)) / 10.0
+        depth = float(params.get("height_mm", 3000.0)) / 10.0
+        lines.addTwoPointRectangle(
+            adsk.core.Point3D.create(ox - w / 2.0, oy - d_cm / 2.0, 0),
+            adsk.core.Point3D.create(ox + w / 2.0, oy + d_cm / 2.0, 0),
+        )
+        lines.addTwoPointRectangle(
+            adsk.core.Point3D.create(ox - w / 2.0 + wt, oy - d_cm / 2.0 + wt, 0),
+            adsk.core.Point3D.create(ox + w / 2.0 - wt, oy + d_cm / 2.0 - wt, 0),
+        )
     else:
         lines.addTwoPointRectangle(adsk.core.Point3D.create(-w / 2.0, -h / 2.0, 0), adsk.core.Point3D.create(w / 2.0, h / 2.0, 0))
         if hole_r > 0:
             circles.addByCenterRadius(adsk.core.Point3D.create(0, 0, 0), hole_r)
 
-    prof = max(sketch.profiles, key=lambda p: p.areaProperties().area)
+    ring_profs = [p for p in sketch.profiles if p.profileLoops.count >= 2]
+    if st in {"hollow_ring", "civil_floor_walls"} and ring_profs:
+        prof = ring_profs[0]
+    else:
+        prof = max(sketch.profiles, key=lambda p: p.areaProperties().area)
     extrudes = comp.features.extrudeFeatures
     extInput = extrudes.createInput(prof, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
     extInput.setDistanceExtent(False, adsk.core.ValueInput.createByReal(depth))
@@ -288,7 +324,10 @@ def _execute_assembly_dag(design, rootComp, payload: dict) -> dict:
             step_opts = imp_mgr.createSTEPImportOptions(str(step_path))
             imp_mgr.importToTarget(step_opts, comp)
         else:
-            _build_native_part_in_comp(comp, str(part.get("shape_type", "rectangular_plate")), part.get("params", {}))
+            native_params = dict(part.get("params", {}))
+            if occ is None:
+                native_params["_origin_mm"] = origin
+            _build_native_part_in_comp(comp, str(part.get("shape_type", "rectangular_plate")), native_params)
 
         _apply_appearance(comp, str(part.get("appearance", "")))
         if occ is not None:
