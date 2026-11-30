@@ -68,8 +68,26 @@ async def critique_viewport_images(
     """Run local qwen2.5vl:7b visual inspection over 1-4 viewport PNG screenshots."""
     encoded_images: List[str] = []
     valid_paths: List[str] = []
+    try:
+        from PIL import Image
+        import io as _io
+    except Exception:
+        Image = None
+        _io = None
     for p in image_paths[:4]:
         if p.exists() and p.is_file():
+            if Image is not None and _io is not None:
+                try:
+                    with Image.open(p) as im:
+                        im_copy = im.convert("RGB")
+                        im_copy.thumbnail((512, 384))
+                        buf = _io.BytesIO()
+                        im_copy.save(buf, format="JPEG", quality=82)
+                        encoded_images.append(base64.b64encode(buf.getvalue()).decode("ascii"))
+                        valid_paths.append(str(p))
+                        continue
+                except Exception:
+                    pass
             encoded_images.append(base64.b64encode(p.read_bytes()).decode("ascii"))
             valid_paths.append(str(p))
 
@@ -94,7 +112,7 @@ async def critique_viewport_images(
         ],
         "format": "json",
         "stream": False,
-        "options": {"temperature": 0.1, "num_predict": 350},
+        "options": {"temperature": 0.1, "num_predict": 350, "num_ctx": 8192},
     }
 
     try:

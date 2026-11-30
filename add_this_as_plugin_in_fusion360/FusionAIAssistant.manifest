@@ -1,6 +1,7 @@
 {
 	"autodeskProduct":	"Fusion",
 	"type":	"addin",
+	"id":	"a7f9c3e2-4b18-4d62-9e1a-8c3b5d7f9045",
 	"author":	"SynthaCAD",
 	"description":	{
 		"":	"SynthaCAD v4.5 Native AI Assistant Sidebar, 3D FEA/CAM Overlays & Coupled Assembly Bridge"

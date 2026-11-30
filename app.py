@@ -1,7 +1,7 @@
 """
 SynthACAD - Agentic CAD Parameter, BOM Decomposition & Pre-Flight Validation Server
 Serves Web UI on http://127.0.0.1:8000
-- 100% Local Ollama Vision-Language (qwen2.5vl:3b) Inference (timeout=30.0)
+- 100% Local Ollama Vision-Language (qwen2.5vl:3b) Inference (timeout=45.0)
 - Multi-Modal 2D Conceptual Sketch Upload Support (Base64 VLM Reasoning)
 - Arbitrary Bolt Count (2 to 16) with dedicated numeric slider/input & exact SVG PCD rendering
 - Live Animated VLM Progress Banner with 100ms precision elapsed-seconds counter & completion badge
@@ -10,10 +10,14 @@ Serves Web UI on http://127.0.0.1:8000
 - shape_type and bolt_count in JSON Feature DAG & TCP 127.0.0.1:9876 Fusion 360 Bridge
 """
 
+import asyncio
 import math
 import json
 import re
 import socket
+import threading
+import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any, List
@@ -22,9 +26,10 @@ import httpx
 from pydantic import BaseModel, Field
 from shapely.geometry import box, Point, Polygon, LineString
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from synthacad.agent_orchestrator import classify_design_intent, run_closed_loop_pipeline
 from synthacad.assembly_schema import resolve_coupled_assembly
@@ -37,13 +42,16 @@ from synthacad.civil_planner import build_civil_floorplan_assembly, parse_civil_
 from synthacad.config import (
     DEFAULT_TEXT_MODEL,
     DEFAULT_VLM_MODEL,
+    EXPORTS_DIR,
     FUSION_DEFAULT_HOST,
     FUSION_DEFAULT_PORT,
+    REPO_DIR,
     SCREENSHOTS_DIR,
     resolve_ollama_base_url,
 )
 from synthacad.export_bundle import build_industry_export_bundle
 from synthacad.fea_engine import detect_calculix_binary, run_part_fea
+from synthacad.fusion_launcher import get_fusion_setup_info, launch_fusion360
 from synthacad.ip_publication import execute_7_act_demo_sequence, generate_month6_ip_and_manuscript
 from synthacad.macro_conversational import parse_macro_conversation
 from synthacad.macro_objects import list_macro_metadata, resolve_macro_object
@@ -63,6 +71,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+WEB_DIR = REPO_DIR / "web"
+if WEB_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 
 # ---------------------------------------------------------
 # CONSTANTS & CONFIGURATION
@@ -939,9 +950,60 @@ def build_feature_dag(
 
 
 # ---------------------------------------------------------
-# TCP TRANSMISSION TO AUTODESK FUSION 360
+# LATEST STUDIO MODEL STATE + TCP TRANSMISSION TO FUSION 360
 # ---------------------------------------------------------
-def transmit_json_to_fusion_socket(payload: dict, host: str = FUSION_DEFAULT_HOST, port: int = FUSION_DEFAULT_PORT, timeout: float = 3.0) -> dict:
+LATEST_STUDIO_STATE: Dict[str, Any] = {
+    "version": 0,
+    "assembly_id": None,
+    "title": None,
+    "payload": None,
+    "pending_fusion_sync": False,
+    "updated_at": None,
+}
+BRIDGE_LOCK = threading.Lock()
+BRIDGE_PENDING_JOBS: List[Dict[str, Any]] = []
+BRIDGE_RESULTS: Dict[str, Dict[str, Any]] = {}
+FUSION_HTML_BRIDGE_LAST_SEEN: float = 0.0
+
+
+def _dispatch_via_html_bridge(payload: dict, timeout: float = 45.0) -> Optional[dict]:
+    """Fallback dispatch through the docked Fusion widget's Chromium adsk.fusionSendData bridge."""
+    if (time.time() - float(FUSION_HTML_BRIDGE_LAST_SEEN or 0.0)) > 5.0:
+        return None
+    job_id = str(uuid.uuid4())
+    evt = threading.Event()
+    with BRIDGE_LOCK:
+        BRIDGE_RESULTS[job_id] = {"event": evt, "result": None}
+        BRIDGE_PENDING_JOBS.append({"job_id": job_id, "payload": payload})
+    if evt.wait(timeout=timeout):
+        with BRIDGE_LOCK:
+            return (BRIDGE_RESULTS.pop(job_id, None) or {}).get("result")
+    with BRIDGE_LOCK:
+        BRIDGE_RESULTS.pop(job_id, None)
+    return None
+
+
+def _record_latest_studio_model(payload: dict, pending: bool = True) -> None:
+    """Remember the latest non-action CAD model so desktop & Fusion widget stay synced."""
+    if not isinstance(payload, dict) or "action" in payload:
+        return
+    if not (isinstance(payload.get("parts"), list) or "shape_type" in payload):
+        return
+    title = (
+        payload.get("title")
+        or payload.get("assembly_id")
+        or payload.get("shape_type")
+        or "Custom Design"
+    )
+    LATEST_STUDIO_STATE["version"] = int(LATEST_STUDIO_STATE.get("version") or 0) + 1
+    LATEST_STUDIO_STATE["assembly_id"] = payload.get("assembly_id") or payload.get("shape_type")
+    LATEST_STUDIO_STATE["title"] = str(title)
+    LATEST_STUDIO_STATE["payload"] = dict(payload)
+    LATEST_STUDIO_STATE["pending_fusion_sync"] = bool(pending)
+    LATEST_STUDIO_STATE["updated_at"] = time.time()
+
+
+def transmit_json_to_fusion_socket(payload: dict, host: str = FUSION_DEFAULT_HOST, port: int = FUSION_DEFAULT_PORT, timeout: float = 30.0) -> dict:
     """Sends JSON (legacy single-part or v3 AssemblyDAG / action) over TCP to Fusion 360 and reads its UI-thread reply."""
     is_assembly_or_action = isinstance(payload.get("parts"), list) or ("action" in payload)
     if is_assembly_or_action:
@@ -998,6 +1060,12 @@ def transmit_json_to_fusion_socket(payload: dict, host: str = FUSION_DEFAULT_HOS
                     fusion_reply = json.loads(b"".join(reply_chunks).decode("utf-8").strip())
                 except Exception:
                     fusion_reply = {"raw": b"".join(reply_chunks).decode("utf-8", errors="replace")}
+            if isinstance(fusion_reply, dict) and fusion_reply.get("status") == "CUSTOM_EVENT_STALLED":
+                bridge_res = _dispatch_via_html_bridge(std_payload, timeout=max(40.0, float(timeout)))
+                if bridge_res is not None:
+                    fusion_reply = bridge_res
+            if not ("action" in std_payload):
+                _record_latest_studio_model(std_payload, pending=False)
             return {
                 "status": "SENT",
                 "success": True,
@@ -1007,6 +1075,8 @@ def transmit_json_to_fusion_socket(payload: dict, host: str = FUSION_DEFAULT_HOS
                 "message": f"Streamed {len(json_bytes):,} bytes ({label}) to Fusion 360 on {host}:{port}",
             }
     except (ConnectionRefusedError, socket.timeout, OSError) as err:
+        if not ("action" in std_payload):
+            _record_latest_studio_model(std_payload, pending=True)
         return {
             "status": "STANDBY_OFFLINE",
             "success": False,
@@ -1448,6 +1518,7 @@ class AutoLoopRequest(BaseModel):
     run_cam: bool = True
     run_vlm: bool = False
     max_repairs: int = 3
+    send_socket: bool = True
 
 
 class CamBundleRequest(BaseModel):
@@ -1531,7 +1602,7 @@ async def api_assembly_catalog(include_extended: bool = False):
 
 
 @app.post("/api/assembly/build")
-async def api_assembly_build(req: AssemblyBuildRequest):
+def api_assembly_build(req: AssemblyBuildRequest):
     """Build a constraint-coupled multi-part assembly, validate in OpenCASCADE, and dispatch to Fusion 360."""
     spec = resolve_coupled_assembly(
         assembly_id=req.assembly_id,
@@ -1549,8 +1620,11 @@ async def api_assembly_build(req: AssemblyBuildRequest):
     )
     asm_payload = spec.model_dump()
     socket_status = None
-    if ocp_report["valid"] and req.send_socket:
-        socket_status = transmit_json_to_fusion_socket(asm_payload, timeout=15.0)
+    if ocp_report["valid"]:
+        if req.send_socket:
+            socket_status = transmit_json_to_fusion_socket(asm_payload, timeout=45.0)
+        else:
+            _record_latest_studio_model(asm_payload, pending=True)
 
     return JSONResponse({
         "success": ocp_report["valid"],
@@ -1561,7 +1635,7 @@ async def api_assembly_build(req: AssemblyBuildRequest):
 
 
 @app.post("/api/assembly/drive")
-async def api_assembly_drive(req: AssemblyDriveRequest):
+def api_assembly_drive(req: AssemblyDriveRequest):
     """Drive Fusion 360 joints live (<30ms) without full STEP rebuild."""
     spec = resolve_coupled_assembly(
         assembly_id=req.assembly_id,
@@ -1609,7 +1683,7 @@ async def api_fusion_critique(req: CritiqueRequest):
     from pathlib import Path as _Path
     paths = [_Path(p) for p in req.image_paths]
     if req.capture_from_fusion:
-        cap = transmit_json_to_fusion_socket({"action": "capture_screenshots", "output_dir": str(SCREENSHOTS_DIR)}, timeout=8.0)
+        cap = await asyncio.to_thread(transmit_json_to_fusion_socket, {"action": "capture_screenshots", "output_dir": str(SCREENSHOTS_DIR)}, timeout=15.0)
         reply = cap.get("fusion_reply") or {}
         if not cap.get("success") or reply.get("status") != "SCREENSHOTS_SAVED":
             return JSONResponse({"success": False, "error": "Failed to capture Fusion screenshots", "socket_status": cap})
@@ -1645,7 +1719,7 @@ async def api_macro_catalog():
 
 
 @app.post("/api/macro/build")
-async def api_macro_build(req: MacroBuildRequest):
+def api_macro_build(req: MacroBuildRequest):
     """Build a detailed macro-object (house/car/bike), run OCP + clash check + auto IFC4/IDS for house."""
     spec = resolve_macro_object(
         macro_id=req.macro_id,
@@ -1664,8 +1738,11 @@ async def api_macro_build(req: MacroBuildRequest):
     bim_info = _run_macro_house_bim_if_applicable(spec.assembly_id, spec.master_drivers) if ocp_report["valid"] else {"bim": None, "bim_validation": None}
     asm_payload = spec.model_dump()
     socket_status = None
-    if ocp_report["valid"] and req.send_socket:
-        socket_status = transmit_json_to_fusion_socket(asm_payload, timeout=15.0)
+    if ocp_report["valid"]:
+        if req.send_socket:
+            socket_status = transmit_json_to_fusion_socket(asm_payload, timeout=45.0)
+        else:
+            _record_latest_studio_model(asm_payload, pending=True)
     return JSONResponse({
         "success": ocp_report["valid"],
         "assembly": asm_payload,
@@ -1701,8 +1778,11 @@ async def api_macro_chat(req: MacroChatRequest):
     bim_info = _run_macro_house_bim_if_applicable(spec.assembly_id, spec.master_drivers) if ocp_report["valid"] else {"bim": None, "bim_validation": None}
     asm_payload = spec.model_dump()
     socket_status = None
-    if ocp_report["valid"] and req.send_socket:
-        socket_status = transmit_json_to_fusion_socket(asm_payload, timeout=15.0)
+    if ocp_report["valid"]:
+        if req.send_socket:
+            socket_status = await asyncio.to_thread(transmit_json_to_fusion_socket, asm_payload, timeout=45.0)
+        else:
+            _record_latest_studio_model(asm_payload, pending=True)
     return JSONResponse({
         "success": ocp_report["valid"],
         "parser": parsed,
@@ -1726,8 +1806,11 @@ async def api_macro_arbitrary(req: ArbitraryPromptRequest):
     )
     asm_payload = spec.model_dump()
     socket_status = None
-    if ocp_report["valid"] and req.send_socket:
-        socket_status = transmit_json_to_fusion_socket(asm_payload, timeout=15.0)
+    if ocp_report["valid"]:
+        if req.send_socket:
+            socket_status = await asyncio.to_thread(transmit_json_to_fusion_socket, asm_payload, timeout=45.0)
+        else:
+            _record_latest_studio_model(asm_payload, pending=True)
     return JSONResponse({
         "success": ocp_report["valid"],
         "assembly": asm_payload,
@@ -1770,7 +1853,7 @@ async def api_studio_status():
 
 
 @app.post("/api/fea/analyze")
-async def api_fea_analyze(req: FeaAnalyzeRequest):
+def api_fea_analyze(req: FeaAnalyzeRequest):
     """Run Gmsh 3D tetrahedral meshing + structural/thermal Tet4 FEA solve on a part .STEP."""
     target = _resolve_cae_target(req.step_path, req.assembly_id, req.part_index)
     fea_res = run_part_fea(
@@ -1795,12 +1878,12 @@ async def api_fea_analyze(req: FeaAnalyzeRequest):
             "action": "overlay_fea_heatmap",
             "heatmap_mesh": fea_clean["preview_heatmap_mesh"],
             "label": lbl,
-        }, timeout=5.0)
+        }, timeout=45.0)
     return JSONResponse({"success": True, "fea": fea_clean, "socket_status": socket_status})
 
 
 @app.post("/api/fea/lightweight")
-async def api_fea_lightweight(req: SimpLightweightRequest):
+def api_fea_lightweight(req: SimpLightweightRequest):
     """Run FEA-guided SIMP sensitivity ranking + OpenCASCADE pocket carving + post-FEA check."""
     target = _resolve_cae_target(req.step_path, req.assembly_id, req.part_index)
     lw_res = simp_lightweight_part(
@@ -1818,7 +1901,7 @@ async def api_fea_lightweight(req: SimpLightweightRequest):
             "lightweight_step_path": lw_res["lightweight_step_path"],
             "name": f"SIMP (-{lw_res['mass_reduction_pct']}% Mass | FOS {lw_res['post_fos']})",
             "replace_visible": True,
-        }, timeout=6.0)
+        }, timeout=45.0)
     return JSONResponse({"success": bool(lw_res.get("success")), "lightweight": lw_res, "socket_status": socket_status})
 
 
@@ -1856,6 +1939,12 @@ async def api_pipeline_autoloop(req: AutoLoopRequest):
         run_vlm=req.run_vlm,
         max_repairs=req.max_repairs,
     )
+    asm_payload = res.get("assembly")
+    if res.get("success") and isinstance(asm_payload, dict):
+        if req.send_socket:
+            res["socket_status"] = await asyncio.to_thread(transmit_json_to_fusion_socket, asm_payload, timeout=45.0)
+        else:
+            _record_latest_studio_model(asm_payload, pending=True)
     return JSONResponse(res)
 
 
@@ -1900,8 +1989,11 @@ def _execute_civil_build(
             bim_validation = {"valid": False, "error": str(exc)}
 
     socket_status = None
-    if ocp_report["valid"] and send_socket:
-        socket_status = transmit_json_to_fusion_socket(asm_payload, timeout=15.0)
+    if ocp_report["valid"]:
+        if send_socket:
+            socket_status = transmit_json_to_fusion_socket(asm_payload, timeout=45.0)
+        else:
+            _record_latest_studio_model(asm_payload, pending=True)
 
     return {
         "success": bool(ocp_report["valid"]),
@@ -1918,7 +2010,7 @@ def _execute_civil_build(
 
 
 @app.post("/api/civil/build")
-async def api_civil_build(req: CivilBuildRequest):
+def api_civil_build(req: CivilBuildRequest):
     """Build multi-floor civil residential 3D layout (separate floors on Z=0 by default, or stacked when stacked=True)."""
     drivers = parse_civil_prompt(req.prompt, req.drivers or None)
     if req.built_up_sqft is not None:
@@ -1981,8 +2073,11 @@ def _execute_assembly_pipeline(
             fea = {k: v for k, v in fea_raw.items() if k != "_raw_solution"}
 
     socket_status = None
-    if ocp_report["valid"] and send_socket:
-        socket_status = transmit_json_to_fusion_socket(asm_payload, timeout=15.0)
+    if ocp_report["valid"]:
+        if send_socket:
+            socket_status = transmit_json_to_fusion_socket(asm_payload, timeout=45.0)
+        else:
+            _record_latest_studio_model(asm_payload, pending=True)
 
     return {
         "success": bool(ocp_report["valid"]),
@@ -1997,7 +2092,7 @@ def _execute_assembly_pipeline(
 
 
 @app.post("/api/aero/analyze")
-async def api_aero_analyze(req: AeroAnalyzeRequest):
+def api_aero_analyze(req: AeroAnalyzeRequest):
     """Build a real-life aeronautical 3D assembly, compute aerodynamics & stability telemetry, and optionally run coupled FEA."""
     spec = resolve_coupled_assembly(assembly_id=req.model_id, drivers=req.drivers or None)
     result = _execute_assembly_pipeline(
@@ -2026,7 +2121,8 @@ async def api_prompt_to_cad(req: PromptToCadRequest):
             civil_drivers["stacked"] = bool(req.stacked)
         elif "stacked" in req.drivers:
             civil_drivers["stacked"] = bool(req.drivers["stacked"])
-        result = _execute_civil_build(
+        result = await asyncio.to_thread(
+            _execute_civil_build,
             civil_drivers,
             export_ifc=True,
             send_socket=req.send_socket,
@@ -2058,7 +2154,8 @@ async def api_prompt_to_cad(req: PromptToCadRequest):
     else:
         spec = resolve_coupled_assembly(assembly_id=target_id, drivers=merged_drivers)
 
-    result = _execute_assembly_pipeline(
+    result = await asyncio.to_thread(
+        _execute_assembly_pipeline,
         spec,
         domain=domain,
         run_fea=req.run_fea,
@@ -2071,7 +2168,7 @@ async def api_prompt_to_cad(req: PromptToCadRequest):
 
 
 @app.post("/api/cam/bundle")
-async def api_cam_bundle(req: CamBundleRequest):
+def api_cam_bundle(req: CamBundleRequest):
     """Export 1-Click Manufacturing Pack (.STEP, .STL, .3MF, RS-274 CNC .NC, FDM .GCODE, Blueprint .PDF, .ZIP)."""
     target = _resolve_cae_target(req.step_path, req.assembly_id, 0)
     meshes = req.meshes
@@ -2094,15 +2191,15 @@ async def api_cam_bundle(req: CamBundleRequest):
     )
     if req.send_socket and bundle.get("cam") and bundle["cam"].get("cnc_nc_path"):
         tool_payload = extract_gcode_toolpath_segments(Path(bundle["cam"]["cnc_nc_path"]))
-        bundle["socket_status"] = transmit_json_to_fusion_socket(tool_payload, timeout=5.0)
+        bundle["socket_status"] = transmit_json_to_fusion_socket(tool_payload, timeout=45.0)
     return JSONResponse(bundle)
 
 
 @app.post("/api/fusion/action")
-async def api_fusion_action(req: FusionActionRequest):
+def api_fusion_action(req: FusionActionRequest):
     """Dispatch native Fusion 360 viewport theatre actions (play_kinematics, turntable_orbit, section_cut, clear_overlays)."""
     payload = {"action": req.action, **(req.params or {})}
-    sock = transmit_json_to_fusion_socket(payload, timeout=15.0)
+    sock = transmit_json_to_fusion_socket(payload, timeout=45.0)
     return JSONResponse({"success": bool(sock.get("success")), "action": req.action, "socket_status": sock})
 
 
@@ -2142,7 +2239,7 @@ async def api_parse_prompt(req: PromptRequest):
         result["validation"] = val
         result["dag"] = val.get("dag")
         if val["valid"] and val.get("dag"):
-            sock = transmit_json_to_fusion_socket(val["dag"])
+            sock = await asyncio.to_thread(transmit_json_to_fusion_socket, val["dag"])
             result["socket_status"] = sock
     return JSONResponse(result)
 
@@ -2193,7 +2290,7 @@ async def api_generate_or_stream(request: Request):
 
     socket_info = None
     if val_result["valid"] and val_result.get("dag"):
-        socket_info = transmit_json_to_fusion_socket(val_result["dag"])
+        socket_info = await asyncio.to_thread(transmit_json_to_fusion_socket, val_result["dag"])
 
     return JSONResponse({
         "success": val_result["valid"],
@@ -2212,7 +2309,7 @@ async def api_generate_or_stream(request: Request):
 
 
 @app.post("/api/validate-and-send")
-async def api_validate_and_send(req: ValidationRequest):
+def api_validate_and_send(req: ValidationRequest):
     val_result = validate_cad_geometry(
         width=req.width,
         length=req.length,
@@ -2249,2416 +2346,111 @@ async def api_fusion_ping():
         return JSONResponse({"status": "OFFLINE", "host": FUSION_DEFAULT_HOST, "port": FUSION_DEFAULT_PORT})
 
 
+@app.get("/api/studio/latest")
+async def api_studio_latest():
+    """Return metadata for the most recently built CAD model so desktop & Fusion widget stay synced."""
+    has_model = LATEST_STUDIO_STATE.get("payload") is not None
+    return JSONResponse({
+        "has_model": has_model,
+        "version": int(LATEST_STUDIO_STATE.get("version") or 0),
+        "assembly_id": LATEST_STUDIO_STATE.get("assembly_id"),
+        "title": LATEST_STUDIO_STATE.get("title"),
+        "pending_fusion_sync": bool(LATEST_STUDIO_STATE.get("pending_fusion_sync")) if has_model else False,
+        "updated_at": LATEST_STUDIO_STATE.get("updated_at"),
+    })
+
+
+@app.post("/api/fusion/sync-latest")
+def api_fusion_sync_latest():
+    """Push the latest queued/generated CAD model over TCP to Autodesk Fusion 360."""
+    payload = LATEST_STUDIO_STATE.get("payload")
+    if not payload:
+        return JSONResponse({
+            "success": False,
+            "title": None,
+            "assembly_id": None,
+            "socket_status": None,
+            "message": "No model has been created yet. Type an idea or pick a Ready Kit first.",
+        })
+    sock = transmit_json_to_fusion_socket(payload, timeout=45.0)
+    return JSONResponse({
+        "success": bool(sock.get("success")),
+        "title": LATEST_STUDIO_STATE.get("title"),
+        "assembly_id": LATEST_STUDIO_STATE.get("assembly_id"),
+        "version": int(LATEST_STUDIO_STATE.get("version") or 0),
+        "socket_status": sock,
+        "message": sock.get("message", ""),
+    })
+
+
+@app.post("/api/fusion/launch")
+def api_fusion_launch():
+    """Launch Autodesk Fusion 360 natively using FusionLauncher.exe."""
+    return JSONResponse(launch_fusion360())
+
+
+@app.get("/api/fusion/setup-info")
+def api_fusion_setup_info():
+    """Return Fusion 360 launcher path, bridge connection status, add-in folder, and recent add-in log lines."""
+    return JSONResponse(get_fusion_setup_info())
+
+
+@app.get("/api/fusion/bridge-next")
+async def api_fusion_bridge_next(has_adsk: str = "0"):
+    """Polled by the Fusion docked palette wrapper when Fusion's Chromium adsk.fusionSendData bridge is active."""
+    global FUSION_HTML_BRIDGE_LAST_SEEN
+    if has_adsk == "1":
+        FUSION_HTML_BRIDGE_LAST_SEEN = time.time()
+    job = None
+    if has_adsk == "1":
+        with BRIDGE_LOCK:
+            if BRIDGE_PENDING_JOBS:
+                job = BRIDGE_PENDING_JOBS.pop(0)
+    if job:
+        return JSONResponse({"has_job": True, "job_id": job["job_id"], "payload": job["payload"]})
+    return JSONResponse({"has_job": False})
+
+
+@app.post("/api/fusion/bridge-result")
+async def api_fusion_bridge_result(request: Request):
+    """Receive execution reply posted back from Fusion's HTMLEventHandler."""
+    body = await request.json()
+    job_id = str(body.get("job_id") or "")
+    result = body.get("result") or {"status": "OK"}
+    with BRIDGE_LOCK:
+        entry = BRIDGE_RESULTS.get(job_id)
+        if entry:
+            entry["result"] = result
+            entry["event"].set()
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/files/download")
+async def api_files_download(path: str):
+    """Safely serve generated export files (.STEP, .STL, .3MF, .GCODE, .NC, .PDF, .ZIP) inside exports/."""
+    if not path:
+        raise HTTPException(status_code=400, detail="Missing path query parameter.")
+    try:
+        candidate = Path(path).resolve()
+        exports_root = EXPORTS_DIR.resolve()
+        docs_root = (REPO_DIR / "docs").resolve()
+        allowed = candidate.is_relative_to(exports_root) or candidate.is_relative_to(docs_root)
+    except Exception:
+        allowed = False
+    if not allowed or not candidate.is_file():
+        raise HTTPException(status_code=404, detail="Requested file not found or outside allowed export directories.")
+    return FileResponse(path=str(candidate), filename=candidate.name)
+
+
 # ---------------------------------------------------------
 # SINGLE PAGE APPLICATION (SPA) WEB UI
 # ---------------------------------------------------------
 @app.get("/", response_class=HTMLResponse)
 async def serve_index(request: Request):
-    html_content = """<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>SynthaCAD v4.5 // Fusion 360 Native AI Assistant & CAD-CAE-CAM Engine</title>
-  <style>
-    :root {
-      --bg-dark: #0a0d14;
-      --card-bg: #111723;
-      --card-border: #1e293b;
-      --accent-blue: #38bdf8;
-      --accent-cyan: #06b6d4;
-      --accent-emerald: #10b981;
-      --accent-rose: #f43f5e;
-      --accent-amber: #f59e0b;
-      --accent-purple: #a855f7;
-      --text-main: #f8fafc;
-      --text-muted: #94a3b8;
-      --font-mono: "SF Mono", "Consolas", "Monaco", "Cascadia Code", monospace;
-      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    }
-
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-
-    body {
-      background: var(--bg-dark);
-      color: var(--text-main);
-      font-family: var(--font-sans);
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-      overflow-x: hidden;
-    }
-
-    header {
-      background: rgba(17, 23, 35, 0.95);
-      border-bottom: 1px solid var(--card-border);
-      backdrop-filter: blur(12px);
-      padding: 12px 24px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      position: sticky;
-      top: 0;
-      z-index: 50;
-    }
-
-    .brand { display: flex; align-items: center; gap: 12px; }
-    .brand-logo {
-      width: 32px; height: 32px;
-      background: linear-gradient(135deg, #0284c7, #06b6d4);
-      border-radius: 8px; display: flex; align-items: center; justify-content: center;
-      font-weight: 800; font-size: 16px; box-shadow: 0 0 15px rgba(6, 182, 212, 0.4);
-    }
-    .brand-title { font-size: 18px; font-weight: 700; letter-spacing: -0.5px; display: flex; align-items: center; gap: 8px; }
-    .brand-tag {
-      font-size: 11px; font-family: var(--font-mono); background: #1e293b; color: var(--accent-cyan);
-      padding: 2px 8px; border-radius: 4px; border: 1px solid rgba(6, 182, 212, 0.3);
-    }
-
-    .system-badges { display: flex; align-items: center; gap: 12px; }
-    .status-badge {
-      display: flex; align-items: center; gap: 8px; font-size: 12px; font-family: var(--font-mono);
-      background: #0f172a; padding: 6px 14px; border-radius: 20px; border: 1px solid var(--card-border);
-    }
-    .status-dot { width: 8px; height: 8px; border-radius: 50%; background: #64748b; }
-    .status-dot.online { background: var(--accent-emerald); box-shadow: 0 0 10px var(--accent-emerald); }
-    .status-dot.offline { background: var(--accent-rose); box-shadow: 0 0 10px var(--accent-rose); }
-
-    .container {
-      max-width: 1650px; width: 100%; margin: 0 auto; padding: 20px 24px;
-      flex: 1; display: flex; flex-direction: column; gap: 20px;
-    }
-
-    /* TOP OLLAMA ERROR BANNER */
-    .ollama-error-banner {
-      display: none;
-      background: rgba(244, 63, 94, 0.15);
-      border: 1px solid rgba(244, 63, 94, 0.5);
-      border-radius: 8px;
-      padding: 14px 20px;
-      color: #fca5a5;
-      font-size: 13px;
-      line-height: 1.5;
-    }
-    .ollama-error-banner.show { display: block; }
-
-    /* ANIMATED VLM PROGRESS BANNER WITH LIVE TIMER */
-    .vlm-progress-banner {
-      display: none;
-      background: linear-gradient(135deg, rgba(6, 182, 212, 0.15), rgba(14, 165, 233, 0.22));
-      border: 1px solid rgba(56, 189, 248, 0.4);
-      border-radius: 8px;
-      padding: 12px 20px;
-      align-items: center;
-      justify-content: space-between;
-      color: #e0f2fe;
-      font-size: 13px;
-      box-shadow: 0 4px 20px rgba(6, 182, 212, 0.2);
-      animation: pulseGlow 1.8s infinite ease-in-out;
-      position: relative;
-      overflow: hidden;
-    }
-    .vlm-progress-banner.show { display: flex; }
-    @keyframes pulseGlow {
-      0%, 100% { border-color: rgba(56, 189, 248, 0.4); box-shadow: 0 0 15px rgba(6, 182, 212, 0.15); }
-      50% { border-color: rgba(56, 189, 248, 0.8); box-shadow: 0 0 25px rgba(6, 182, 212, 0.35); }
-    }
-    .vlm-spinner {
-      display: inline-block;
-      width: 16px;
-      height: 16px;
-      border: 2px solid rgba(56, 189, 248, 0.3);
-      border-top-color: #38bdf8;
-      border-radius: 50%;
-      animation: spin 0.8s linear infinite;
-    }
-    @keyframes spin { to { transform: rotate(360deg); } }
-
-    /* PRODUCT PILLS */
-    .demo-pills-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .demo-pills-label { font-size: 12px; font-family: var(--font-mono); color: var(--accent-cyan); text-transform: uppercase; letter-spacing: 0.5px; }
-
-    .pill-btn {
-      background: linear-gradient(135deg, #131d2e, #1a2538);
-      border: 1px solid #2b394f; color: #e2e8f0; border-radius: 20px;
-      padding: 7px 16px; font-size: 12px; font-weight: 600; cursor: pointer;
-      display: flex; align-items: center; gap: 8px; transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-    }
-    .pill-btn:hover {
-      background: linear-gradient(135deg, #1e293b, #2a3a54);
-      border-color: var(--accent-cyan); color: #fff; transform: translateY(-2px);
-      box-shadow: 0 4px 15px rgba(6, 182, 212, 0.25);
-    }
-    .pill-btn.active { border-color: var(--accent-cyan); background: rgba(6, 182, 212, 0.15); color: #38bdf8; }
-
-    /* PROMPT & MULTI-MODAL SKETCH UPLOAD CARD */
-    .prompt-card {
-      background: var(--card-bg); border: 1px solid var(--card-border);
-      border-radius: 12px; padding: 18px 24px; display: flex; flex-direction: column; gap: 14px;
-      box-shadow: 0 8px 30px rgba(0,0,0,0.3);
-    }
-    .prompt-header { display: flex; justify-content: space-between; align-items: center; }
-    .prompt-header h2 { font-size: 15px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--accent-cyan); display: flex; align-items: center; gap: 8px; }
-
-    .prompt-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
-    .prompt-input {
-      flex: 1; min-width: 320px; background: #0a0e17; border: 1px solid #27354a; border-radius: 8px;
-      padding: 12px 16px; color: #fff; font-size: 14px; outline: none; transition: all 0.2s;
-    }
-    .prompt-input:focus { border-color: var(--accent-cyan); box-shadow: 0 0 0 2px rgba(6, 182, 212, 0.2); }
-
-    .sketch-upload-wrap { display: flex; align-items: center; gap: 10px; }
-    .sketch-upload-btn {
-      background: #131d2e; border: 1px dashed var(--accent-cyan); border-radius: 8px;
-      padding: 10px 16px; color: var(--accent-cyan); font-size: 12px; font-weight: 600;
-      cursor: pointer; display: flex; align-items: center; gap: 8px; transition: all 0.2s;
-      white-space: nowrap;
-    }
-    .sketch-upload-btn:hover { background: rgba(6, 182, 212, 0.15); }
-
-    .sketch-preview-box {
-      display: none; align-items: center; gap: 8px; background: #090e17;
-      border: 1px solid #27354a; border-radius: 8px; padding: 4px 8px;
-    }
-    .sketch-preview-box.has-img { display: flex; }
-    .sketch-thumb { width: 36px; height: 36px; object-fit: cover; border-radius: 4px; border: 1px solid #38bdf8; }
-    .sketch-remove-btn {
-      background: #1e293b; color: #fca5a5; border: none; border-radius: 4px;
-      padding: 3px 6px; font-size: 11px; cursor: pointer;
-    }
-    .sketch-remove-btn:hover { background: #e11d48; color: #fff; }
-
-    .btn {
-      background: linear-gradient(135deg, #0284c7, #06b6d4); color: #fff; border: none;
-      border-radius: 8px; padding: 0 22px; height: 42px; font-weight: 600; font-size: 13px; cursor: pointer;
-      display: flex; align-items: center; gap: 8px; transition: all 0.2s; white-space: nowrap;
-    }
-    .btn:hover { opacity: 0.92; transform: translateY(-1px); box-shadow: 0 4px 14px rgba(6, 182, 212, 0.4); }
-    .btn-secondary { background: #1e293b; border: 1px solid #334155; }
-    .btn-secondary:hover { background: #27354a; box-shadow: none; }
-
-    /* DECOMPOSITION & BOM STUDIO HUD */
-    .decomp-hud {
-      background: var(--card-bg); border: 1px solid var(--card-border);
-      border-radius: 12px; padding: 20px 24px; display: flex; flex-direction: column; gap: 16px;
-      box-shadow: 0 8px 30px rgba(0,0,0,0.3);
-    }
-    .decomp-top-bar {
-      display: flex; justify-content: space-between; align-items: flex-start;
-      flex-wrap: wrap; gap: 14px; border-bottom: 1px solid #1e293b; padding-bottom: 16px;
-    }
-    .product-title-group h3 { font-size: 20px; font-weight: 700; color: #fff; letter-spacing: -0.3px; }
-    .product-meta-chips { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .meta-chip {
-      font-family: var(--font-mono); font-size: 12px; padding: 5px 12px; border-radius: 6px;
-      background: #0d131f; border: 1px solid #1e293b; display: flex; align-items: center; gap: 6px;
-    }
-    .meta-chip.topology { background: rgba(6, 182, 212, 0.15); border-color: rgba(6, 182, 212, 0.4); color: #38bdf8; font-weight: 700; }
-    .meta-chip.fos { background: rgba(16, 185, 129, 0.12); border-color: rgba(16, 185, 129, 0.35); color: #6ee7b7; }
-    .meta-chip.complexity { background: rgba(56, 189, 248, 0.12); border-color: rgba(56, 189, 248, 0.35); color: #7dd3fc; }
-    .meta-chip.material { background: rgba(168, 85, 247, 0.12); border-color: rgba(168, 85, 247, 0.35); color: #d8b4fe; }
-
-    .decomp-tables-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 20px; }
-    @media (max-width: 1250px) { .decomp-tables-grid { grid-template-columns: 1fr; } }
-
-    .table-container {
-      background: #090d16; border: 1px solid #1a2333; border-radius: 8px; padding: 14px;
-      display: flex; flex-direction: column; gap: 10px; overflow-x: auto;
-    }
-    .table-heading { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; color: var(--accent-cyan); display: flex; align-items: center; justify-content: space-between; }
-    .table-subtext { font-size: 11px; color: var(--text-muted); margin-top: -6px; }
-
-    table.hud-table { width: 100%; border-collapse: collapse; font-size: 12px; text-align: left; }
-    table.hud-table th { background: #0f172a; color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; font-weight: 600; text-transform: uppercase; padding: 9px 12px; border-bottom: 1px solid #1e293b; }
-    table.hud-table td { padding: 10px 12px; border-bottom: 1px solid #162032; color: #cbd5e1; vertical-align: middle; }
-    table.hud-table tr:hover td { background: rgba(255, 255, 255, 0.02); }
-    .badge-phase3 { font-family: var(--font-mono); font-size: 10px; background: rgba(6, 182, 212, 0.12); color: var(--accent-cyan); border: 1px solid rgba(6, 182, 212, 0.3); padding: 3px 8px; border-radius: 12px; }
-    .phase3-callout { background: rgba(6, 182, 212, 0.08); border: 1px dashed rgba(6, 182, 212, 0.35); border-radius: 6px; padding: 8px 14px; font-size: 11px; color: #7dd3fc; }
-
-    /* WORKBENCH 3-COL GRID */
-    .grid-workbench { display: grid; grid-template-columns: 360px 1fr 440px; gap: 20px; flex: 1; }
-    @media (max-width: 1300px) { .grid-workbench { grid-template-columns: 1fr; } }
-
-    .panel {
-      background: var(--card-bg); border: 1px solid var(--card-border);
-      border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 16px;
-      box-shadow: 0 8px 24px rgba(0,0,0,0.25);
-    }
-    .panel-header { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #1e293b; padding-bottom: 12px; }
-    .panel-title { font-size: 14px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase; color: var(--text-muted); display: flex; align-items: center; gap: 8px; }
-
-    .topology-selector { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-    .top-opt-btn {
-      background: #0d131f; border: 1px solid #1e293b; color: #94a3b8; border-radius: 6px;
-      padding: 6px 10px; font-size: 11px; font-family: var(--font-mono); cursor: pointer; text-align: center;
-      transition: all 0.15s;
-    }
-    .top-opt-btn:hover { background: #1a2538; color: #fff; }
-    .top-opt-btn.active { background: rgba(6, 182, 212, 0.2); border-color: var(--accent-cyan); color: #38bdf8; font-weight: 700; }
-
-    .slider-card { background: #0d131f; border: 1px solid #1a2333; border-radius: 8px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
-    .slider-labels { display: flex; justify-content: space-between; align-items: center; font-size: 13px; }
-    .slider-name { font-weight: 600; color: #cbd5e1; }
-    .slider-val-box { font-family: var(--font-mono); background: #060910; border: 1px solid #27354a; border-radius: 4px; padding: 2px 8px; color: var(--accent-cyan); font-size: 13px; width: 72px; text-align: right; }
-
-    input[type=range] { -webkit-appearance: none; width: 100%; height: 6px; border-radius: 3px; background: #1e293b; outline: none; }
-    input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 16px; height: 16px; border-radius: 50%; background: var(--accent-cyan); cursor: pointer; box-shadow: 0 0 10px rgba(6, 182, 212, 0.7); }
-
-    .toggle-row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--text-muted); padding: 6px 0; }
-
-    .validation-banner { border-radius: 8px; padding: 14px 18px; display: flex; flex-direction: column; gap: 6px; transition: all 0.25s; }
-    .validation-banner.valid { background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.35); color: #6ee7b7; }
-    .validation-banner.invalid { background: rgba(244, 63, 94, 0.12); border: 1px solid rgba(244, 63, 94, 0.4); color: #fca5a5; }
-    .val-headline { font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 8px; }
-    .val-details { font-size: 12px; line-height: 1.5; }
-
-    .cad-viewport {
-      background: #070a10; border: 1px solid #1a2333; border-radius: 8px; flex: 1; min-height: 420px;
-      display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden;
-      background-image: 
-        linear-gradient(rgba(30, 41, 59, 0.3) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(30, 41, 59, 0.3) 1px, transparent 1px);
-      background-size: 20px 20px;
-    }
-    .cad-overlay-badge {
-      position: absolute; top: 10px; left: 10px; background: rgba(10, 14, 23, 0.85);
-      border: 1px solid var(--card-border); font-family: var(--font-mono); font-size: 11px;
-      padding: 4px 8px; border-radius: 4px; color: var(--text-muted); z-index: 5;
-    }
-    .cad-legend {
-      position: absolute; bottom: 10px; right: 10px; background: rgba(10, 14, 23, 0.85);
-      border: 1px solid var(--card-border); font-family: var(--font-mono); font-size: 10px;
-      padding: 6px 10px; border-radius: 4px; display: flex; flex-direction: column; gap: 4px; z-index: 5;
-    }
-    .legend-item { display: flex; align-items: center; gap: 6px; }
-    .legend-box { width: 10px; height: 10px; border-radius: 2px; }
-
-    .telemetry-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-    .telemetry-card { background: #0d131f; border: 1px solid #1a2333; border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 4px; }
-    .telem-label { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; }
-    .telem-val { font-family: var(--font-mono); font-size: 18px; font-weight: 700; color: #fff; }
-    .telem-unit { font-size: 11px; color: var(--accent-cyan); margin-left: 3px; }
-
-    .dag-container {
-      background: #070a10; border: 1px solid #1a2333; border-radius: 8px; padding: 12px;
-      flex: 1; display: flex; flex-direction: column; gap: 8px; overflow: hidden; min-height: 220px;
-    }
-    .dag-bar { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); }
-    pre.json-view { font-family: var(--font-mono); font-size: 11px; color: #7dd3fc; overflow: auto; max-height: 260px; background: transparent; line-height: 1.45; }
-
-    .socket-status-box { background: #0d131f; border: 1px solid #1a2333; border-radius: 8px; padding: 12px; font-size: 12px; display: flex; flex-direction: column; gap: 6px; }
-    .socket-headline { display: flex; justify-content: space-between; align-items: center; font-weight: 600; }
-
-    /* COMPACT DOCKED FUSION 360 SIDEBAR MODE (?ui=fusion) */
-    body.fusion-sidebar { overflow-x: hidden; }
-    body.fusion-sidebar header { flex-wrap: wrap; gap: 8px; padding: 10px 12px; }
-    body.fusion-sidebar .container { padding: 10px 10px; gap: 12px; max-width: 100%; overflow-x: hidden; }
-    body.fusion-sidebar .prompt-card, body.fusion-sidebar .panel { padding: 12px; max-width: 100%; overflow: hidden; }
-    body.fusion-sidebar .prompt-card * { max-width: 100%; min-width: 0; }
-    body.fusion-sidebar select.prompt-input { width: 100% !important; text-overflow: ellipsis; }
-    body.fusion-sidebar div[style*="display: flex"] { flex-wrap: wrap !important; }
-    body.fusion-sidebar .prompt-card div[style*="grid-template-columns"],
-    body.fusion-sidebar .decomp-tables-grid,
-    body.fusion-sidebar .grid-workbench { display: flex !important; flex-direction: column !important; grid-template-columns: 1fr !important; }
-    body.fusion-sidebar .system-badges { flex-wrap: wrap; gap: 6px; }
-    body.fusion-sidebar .status-badge { font-size: 10px; padding: 4px 8px; }
-    body.fusion-sidebar .brand-title { font-size: 14px; }
-    body.fusion-sidebar .brand-tag { font-size: 9px; }
-    body.fusion-sidebar #hud-3d-canvas { height: 220px !important; }
-  </style>
-</head>
-<body>
-
-  <!-- HEADER -->
-  <header>
-    <div class="brand">
-      <div class="brand-logo">Δ</div>
-      <div class="brand-title">
-        SYNTHACAD <span class="brand-tag">v4.5 // FUSION 360 NATIVE AI ASSISTANT &amp; CAE/CAM</span>
-      </div>
-    </div>
-
-    <div class="system-badges">
-      <div class="status-badge" id="badge-ollama">
-        <span class="status-dot offline" id="dot-ollama"></span>
-        <span id="label-ollama">Ollama VLM: Detecting...</span>
-      </div>
-      <div class="status-badge" id="badge-fusion">
-        <span class="status-dot offline" id="dot-fusion"></span>
-        <span>Fusion 360 (TCP 9876): <span id="label-fusion">Offline</span></span>
-      </div>
-    </div>
-  </header>
-
-  <!-- CONTAINER -->
-  <div class="container">
-
-    <!-- CRITICAL OLLAMA ERROR BANNER -->
-    <div class="ollama-error-banner" id="banner-ollama-err">
-      <strong>❌ Local Ollama VLM (qwen2.5vl:7b) Execution Failed:</strong><br>
-      <span id="msg-ollama-err">Ollama is unreachable. Please start Ollama by running <code>ollama serve</code> in your terminal.</span>
-    </div>
-
-    <!-- ANIMATED VLM PROGRESS BANNER WITH LIVE TIMER -->
-    <div class="vlm-progress-banner" id="banner-vlm-progress">
-      <div style="display: flex; align-items: center; gap: 10px;">
-        <span class="vlm-spinner"></span>
-        <span><strong>Local Ollama (qwen2.5:7b / qwen2.5vl:7b)</strong> is analyzing prompt & decomposing BOM...</span>
-      </div>
-      <div style="font-family: var(--font-mono); font-weight: 700; color: #38bdf8; font-size: 14px;">
-        <span id="vlm-timer">0.0s</span>
-      </div>
-    </div>
-
-    <!-- MULTI-DOMAIN PROMPT-TO-CAD SWITCHER & 1-CLICK PRESETS -->
-    <div class="demo-pills-bar" id="domain-switcher-bar" style="margin-bottom: 8px; border-color: #1e3a5f;">
-      <div class="demo-pills-label">🎯 Target Domain:</div>
-      <button class="pill-btn active" id="dom-auto" type="button" onclick="setDomainMode('auto')"><span>🤖 Auto-Detect</span></button>
-      <button class="pill-btn" id="dom-mechanical" type="button" onclick="setDomainMode('mechanical')"><span>⚙️ Mechanical</span></button>
-      <button class="pill-btn" id="dom-civil" type="button" onclick="setDomainMode('civil')"><span>🏢 Civil (Z=0 / Stacked)</span></button>
-      <button class="pill-btn" id="dom-aeronautical" type="button" onclick="setDomainMode('aeronautical')"><span>✈️ Aeronautical &amp; Physics</span></button>
-      <button class="btn btn-secondary" id="btn-civil-stack-toggle" type="button" onclick="toggleCivilStacked()" style="margin-left: auto; padding: 6px 12px; font-size: 12px;">
-        <span>📐 Civil Mode: Separate Floors (Z=0)</span>
-      </button>
-    </div>
-
-    <!-- 1-CLICK PRODUCT EXAMPLE PILLS -->
-    <div class="demo-pills-bar">
-      <div class="demo-pills-label">⚡ Prompt Presets:</div>
-      <button class="pill-btn" id="pill-rover" onclick="selectDomainPreset('6-wheel planetary Mars rover with camera mast', 'mechanical', 'rover')">
-        <span>🛸 6-Wheel Rover</span>
-      </button>
-      <button class="pill-btn" id="pill-rocket" onclick="selectDomainPreset('Aerodynamic 2-stage rocket with 4 delta fins and bell nozzle', 'aeronautical', 'rocket')">
-        <span>🚀 Orbital Rocket</span>
-      </button>
-      <button class="pill-btn" id="pill-motor" onclick="selectDomainPreset('TEFC 3-phase electric induction motor with cooling fins', 'mechanical', 'motor')">
-        <span>⚡ Electric Motor</span>
-      </button>
-      <button class="pill-btn" id="pill-screw" onclick="selectDomainPreset('M12 x 60mm ISO hex bolt screw and matching hex nut', 'mechanical', 'screw')">
-        <span>🔩 ISO Screw &amp; Nut</span>
-      </button>
-      <button class="pill-btn" id="pill-civil" onclick="selectDomainPreset('2-floor 1800 sq ft residential house with 3 bedrooms, living room, dining hall, kitchen, 2 washrooms, balcony', 'civil', 'civil')">
-        <span>🏢 1800 sqft 2-Floor House (Z=0)</span>
-      </button>
-      <button class="pill-btn" id="pill-uav" onclick="selectDomainPreset('Fixed-wing composite UAV aircraft NACA 2412 1800mm wingspan', 'aeronautical', 'uav')">
-        <span>🛩️ Fixed-Wing UAV</span>
-      </button>
-      <button class="pill-btn" id="pill-wing" onclick="selectDomainPreset('Swept NACA 4412 tapered wing 1400mm span 15 deg sweep', 'aeronautical', 'wing')">
-        <span>🌬️ NACA Swept Wing</span>
-      </button>
-      <button class="pill-btn" id="pill-fan" onclick="selectDomainPreset('120mm ducted fan electric propulsor with 7 NACA blades', 'aeronautical', 'fan')">
-        <span>🌀 Ducted Turbofan</span>
-      </button>
-      <button class="pill-btn active" id="pill-flange" onclick="selectProductPreset('4-bolt pipe flange coupling', 'flange')">
-        <span>⚙️ 4-Bolt Pipe Flange</span>
-      </button>
-      <button class="pill-btn" id="pill-flange9" onclick="selectProductPreset('circular flange 130mm OD with 9 bolt holes and 35mm bore', 'flange9')">
-        <span>⚙️ 9-Bolt Flange</span>
-      </button>
-      <button class="pill-btn" id="pill-nema" onclick="selectProductPreset('NEMA 17 stepper motor L-bracket', 'nema')">
-        <span>📐 NEMA-17 L-Bracket</span>
-      </button>
-      <button class="pill-btn" id="pill-slot" onclick="selectProductPreset('slotted plate with 2 rail adjusters', 'slot')">
-        <span>🎚️ Slotted Plate</span>
-      </button>
-      <button class="pill-btn" id="pill-plate" onclick="selectProductPreset('140 by 90 mounting plate 15 thick with 25 center bore', 'plate')">
-        <span>🛡️ Heavy Plate</span>
-      </button>
-    </div>
-
-    <!-- PROMPT & MULTI-MODAL SKETCH UPLOAD CARD -->
-    <div class="prompt-card">
-      <div class="prompt-header">
-        <h2>⚡ Prompt-to-CAD Engine (Mechanical • Civil Z=0 / Stacked • Aeronautical Physics • Fusion 360)</h2>
-        <span style="font-size: 12px; color: var(--text-muted);" id="prompt-engine-label">Engine: Local Ollama (qwen2.5:7b + qwen2.5vl:7b)</span>
-      </div>
-      <div class="prompt-row">
-        <input 
-          type="text" 
-          id="prompt-input" 
-          class="prompt-input" 
-          placeholder="Prompt anything: '6-wheel rover', 'M12 bolt screw', '2-floor 1800 sqft 3BHK house', 'NACA 4412 fixed-wing UAV'..." 
-          value="4-bolt pipe flange coupling"
-          onkeydown="if(event.key === 'Enter') handlePromptEnter();"
-        />
-
-        <!-- MULTI-MODAL 2D SKETCH UPLOAD INPUT -->
-        <div class="sketch-upload-wrap">
-          <label for="sketch-file-input" class="sketch-upload-btn">
-            <span>📷 Upload 2D Conceptual Sketch (Optional PNG/JPG)</span>
-          </label>
-          <input type="file" id="sketch-file-input" accept="image/png,image/jpeg,image/webp" style="display: none;" onchange="handleSketchUpload(event)">
-          
-          <div class="sketch-preview-box" id="sketch-preview-box">
-            <img id="sketch-thumb" class="sketch-thumb" src="" alt="Sketch">
-            <button type="button" class="sketch-remove-btn" onclick="clearSketchUpload()">✕</button>
-          </div>
-        </div>
-
-        <button class="btn" id="btn-parse-prompt" onclick="parsePrompt()">
-          <span>⚡ Decompose Product &amp; BOM</span>
-        </button>
-        <button class="btn" id="btn-prompt-to-cad" type="button" onclick="runPromptToCad()" style="background: linear-gradient(135deg, #0ea5e9, #10b981);">
-          <span>🚀 Prompt → 3D CAD (OpenCASCADE + Fusion)</span>
-        </button>
-      </div>
-    </div>
-
-    <!-- SECTION 2: PRODUCT DECOMPOSITION & BILL OF MATERIALS (BOM) HUD -->
-    <div class="decomp-hud">
-      <div class="decomp-top-bar">
-        <div class="product-title-group">
-          <span style="font-size: 11px; font-family: var(--font-mono); color: var(--accent-cyan);">PHASE-2 TOPOLOGY SPECIFICATION</span>
-          <h3 id="hud-product-title">Class 150 Circular 4-Bolt Flange Coupling</h3>
-        </div>
-        <div class="product-meta-chips">
-          <div class="meta-chip topology" id="hud-topology">
-            <span>Topology:</span> <strong id="hud-topology-val">circular_flange</strong>
-          </div>
-          <div class="meta-chip complexity" id="hud-complexity">
-            <span>Complexity:</span> <strong id="hud-complexity-val">Medium (Sub-Assembly)</strong>
-          </div>
-          <div class="meta-chip material" id="hud-material">
-            <span>Material:</span> <strong id="hud-material-val">Aluminum 6061-T6</strong>
-          </div>
-          <div class="meta-chip fos" id="hud-fos">
-            <span>Target FOS:</span> <strong>1.50</strong>
-          </div>
-        </div>
-      </div>
-
-      <!-- 2 TABLES: BOM & PARAMETRIC CONSTRAINTS -->
-      <div class="decomp-tables-grid">
-        
-        <!-- TABLE 1: REQUIRED COMPONENTS & FEATURE OPERATIONS -->
-        <div class="table-container">
-          <div class="table-heading">
-            <span>📦 Required Components & Feature Operations (Phase-2 BOM)</span>
-            <span class="badge-phase3">Phase-3 Multi-Assembly Scheduled</span>
-          </div>
-          <div class="table-subtext">All constituent parts, fastener hardware kits, and sequential CAD procedural operations.</div>
-          <table class="hud-table">
-            <thead>
-              <tr>
-                <th style="width: 25%;">Part / Sub-Part</th>
-                <th style="width: 8%;">Qty</th>
-                <th style="width: 27%;">Dimensions Spec</th>
-                <th style="width: 40%;">CAD Feature Operations</th>
-              </tr>
-            </thead>
-            <tbody id="bom-table-body"></tbody>
-          </table>
-          <div class="phase3-callout">
-            <span>⚡</span>
-            <span><strong>Multi-Body Note:</strong> The primary base component is live-linked to the parametric sliders, Shapely pre-flight engine, and Autodesk Fusion 360 TCP streamer below. Full multi-part assembly synthesis is scheduled for Phase 3.</span>
-          </div>
-        </div>
-
-        <!-- TABLE 2: REQUIRED PARAMETRIC DIMENSIONS & TOLERANCES -->
-        <div class="table-container">
-          <div class="table-heading">
-            <span>📐 Required Parametric Dimensions & ISO Tolerances</span>
-            <span style="font-family: var(--font-mono); font-size: 11px; color: var(--accent-emerald);">ISO Fit Class Compliant</span>
-          </div>
-          <div class="table-subtext">Extracted geometric dimensions, manufacturing fit tolerances (e.g. H7, ±0.05 mm), and engineering constraint rules.</div>
-          <table class="hud-table">
-            <thead>
-              <tr>
-                <th style="width: 32%;">Parameter</th>
-                <th style="width: 18%;">Value (mm)</th>
-                <th style="width: 22%;">Tolerance</th>
-                <th style="width: 28%;">Constraint / Intent Rule</th>
-              </tr>
-            </thead>
-            <tbody id="dim-table-body"></tbody>
-          </table>
-        </div>
-
-      </div>
-    </div>
-
-    <!-- COUPLED MULTI-PART ASSEMBLY & BIM VERIFICATION PANEL (MULTI-DOMAIN KERNEL) -->
-    <div class="prompt-card" style="margin-bottom: 16px;">
-      <div class="prompt-header">
-        <h2>🧩 Multi-Domain 3D Assembly Kernel (Mechanical + Civil Z=0/Stacked + Aeronautical Physics)</h2>
-        <span style="font-size: 12px; color: var(--accent-emerald);" id="asm-status-chip">Loading Multi-Domain Catalog...</span>
-      </div>
-
-      <!-- DEPARTMENT FILTER PILLS -->
-      <div id="asm-dept-pills" style="display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0;"></div>
-
-      <div style="display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; align-items: start;">
-        <div>
-          <div style="display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: end; margin-bottom: 10px;">
-            <div>
-              <label style="font-size: 11px; color: var(--text-muted); display: block; margin-bottom: 4px;">Department Assembly Preset</label>
-              <select id="asm-preset-select" class="prompt-input" style="padding: 8px 10px; width: 100%;" onchange="onSelectCatalogAssembly()"></select>
-              <div id="asm-desc-text" style="font-size: 11px; color: var(--text-muted); margin-top: 4px;"></div>
-            </div>
-            <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-              <button class="btn" id="btn-asm-build" type="button" onclick="buildCoupledAssembly(true)">
-                <span>⚙️ Build + STEP</span>
-              </button>
-              <button class="btn btn-secondary" type="button" id="btn-asm-animate" onclick="toggleAssemblyAnimate()">
-                <span>▶ Animate</span>
-              </button>
-              <button class="btn btn-secondary" type="button" id="btn-studio-civil-toggle" onclick="toggleCivilStacked()">
-                <span>📐 Civil Z=0 / Stack</span>
-              </button>
-              <button class="btn btn-secondary" type="button" onclick="testBimHouse()">
-                <span>🏠 BIM IFC4</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- DYNAMIC MASTER DRIVERS -->
-          <div id="asm-drivers-box" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 8px; margin-bottom: 10px;"></div>
-
-          <!-- EXPLODE & DRIVE MOTION CONTROLS -->
-          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; background: #0d131f; border: 1px solid #1a2333; border-radius: 8px; padding: 10px;">
-            <div>
-              <label style="font-size: 11px; color: var(--text-muted); display: flex; justify-content: space-between;">
-                <span>Explode Assembly</span>
-                <strong style="color: var(--accent-cyan); font-family: var(--font-mono);"><span id="asm-explode-val">0</span>%</strong>
-              </label>
-              <input type="range" id="asm-explode-slide" min="0" max="100" step="5" value="0" oninput="document.getElementById('asm-explode-val').innerText=this.value" onchange="buildCoupledAssembly(true)">
-            </div>
-            <div>
-              <label style="font-size: 11px; color: var(--text-muted); display: flex; justify-content: space-between;">
-                <span>Drive Joint Angle</span>
-                <strong style="color: var(--accent-emerald); font-family: var(--font-mono);"><span id="asm-angle-val">0</span>°</strong>
-              </label>
-              <input type="range" id="asm-angle-slide" min="0" max="360" step="15" value="0" oninput="onDriveAngleInput(this.value)">
-            </div>
-          </div>
-
-          <!-- PER-PART STACKUP & SOLO / OVERRIDE DRAWER -->
-          <div style="background: #0d131f; border: 1px solid #1a2333; border-radius: 8px; padding: 10px;">
-            <div style="font-size: 11px; font-family: var(--font-mono); color: var(--accent-cyan); margin-bottom: 6px;">PER-PART STACKUP, SOLO VISIBILITY &amp; FREE ADJUSTMENTS</div>
-            <div id="asm-parts-drawer" style="display: flex; flex-direction: column; gap: 6px; max-height: 185px; overflow-y: auto;"></div>
-          </div>
-        </div>
-
-        <!-- INTERACTIVE 3D SHADED ASSEMBLY VIEWPORT -->
-        <div style="background: #070a10; border: 1px solid #1a2333; border-radius: 8px; position: relative; overflow: hidden;">
-          <div style="position: absolute; top: 8px; left: 10px; font-family: var(--font-mono); font-size: 10px; color: var(--text-muted); z-index: 2;">
-            3D OPENCASCADE B-REP VIEW (Drag to Orbit • Scroll to Zoom)
-          </div>
-          <canvas id="hud-3d-canvas" width="540" height="330" style="width: 100%; height: 330px; display: block; cursor: grab;"></canvas>
-        </div>
-      </div>
-
-      <div id="domain-telemetry-hud" style="display: none; margin-top: 10px; background: #0d131f; border: 1px solid #1e3a5f; border-radius: 8px; padding: 10px; font-family: var(--font-mono); font-size: 11px;"></div>
-
-      <div id="asm-report-box" style="margin-top: 10px; font-family: var(--font-mono); font-size: 11px; color: #94a3b8;">
-        Select any department assembly to build 3D B-Rep geometry, verify zero clashes, export .STEP/.STL, and stream to Fusion 360.
-      </div>
-    </div>
-
-    <!-- MACRO-OBJECT STUDIO & CONVERSATIONAL CAD MORPHING (MONTH 3) -->
-    <div class="prompt-card" style="margin-bottom: 16px;">
-      <div class="prompt-header">
-        <h2>🏗️ Macro-Object Studio &amp; Conversational CAD (House / Car / Bike / Prompt Anything)</h2>
-        <span style="font-size: 12px; color: var(--accent-cyan);" id="macro-status-chip">Loading Macro Modes...</span>
-      </div>
-
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; margin-top: 8px;">
-        <!-- LEFT: STRUCTURED MACRO PRESETS + SLIDERS + CONVERSATIONAL EDIT -->
-        <div style="background: #0d131f; border: 1px solid #1a2333; border-radius: 8px; padding: 10px;">
-          <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap;">
-            <select id="macro-select" class="prompt-input" style="padding: 7px 10px; flex: 1;" onchange="onSelectMacro()"></select>
-            <button class="btn" type="button" onclick="buildMacroObject(true)">⚙️ Build Macro + STEP/IFC</button>
-          </div>
-          <div id="macro-drivers-box" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-bottom: 10px;"></div>
-          <div style="display: flex; gap: 8px; margin-top: 6px;">
-            <input type="text" id="macro-chat-input" class="prompt-input" style="flex: 1; padding: 8px 10px;" placeholder="e.g. Make it 2-story with back door, balcony, and gable roof" value="Make it 2-story with front and back door, gable roof, balcony">
-            <button class="btn btn-secondary" type="button" onclick="submitMacroChat()">💬 Morph</button>
-          </div>
-        </div>
-
-        <!-- RIGHT: SANDBOXED PROMPT ANYTHING COMPOSER -->
-        <div style="background: #0d131f; border: 1px solid #1a2333; border-radius: 8px; padding: 10px;">
-          <div style="font-size: 11px; font-family: var(--font-mono); color: var(--accent-emerald); margin-bottom: 6px;">SANDBOXED PRIMITIVE COMPOSER (PROMPT ANYTHING)</div>
-          <div style="display: flex; gap: 8px; margin-bottom: 8px;">
-            <input type="text" id="arbitrary-prompt-input" class="prompt-input" style="flex: 1; padding: 8px 10px;" placeholder="e.g. two-stage aerospace rocket with fins, desk lamp, table" value="aerospace rocket with conical nose and 4 stabilizer fins">
-            <button class="btn" type="button" onclick="submitArbitraryComposer()">🚀 Compose 3D</button>
-          </div>
-          <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px;">
-            <button type="button" class="pill-btn" onclick="document.getElementById('arbitrary-prompt-input').value='aerospace rocket with conical nose and 4 stabilizer fins';submitArbitraryComposer();">🚀 Rocket</button>
-            <button type="button" class="pill-btn" onclick="document.getElementById('arbitrary-prompt-input').value='articulated studio desk lamp';submitArbitraryComposer();">💡 Desk Lamp</button>
-            <button type="button" class="pill-btn" onclick="document.getElementById('arbitrary-prompt-input').value='precision workshop table';submitArbitraryComposer();">🪑 Table</button>
-          </div>
-          <div id="macro-report-box" style="font-family: var(--font-mono); font-size: 11px; color: #94a3b8;">
-            Morph a parametric macro-object or compose arbitrary 3D primitives directly into the live viewport above.
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- CAE 3D FEA, SIMP LIGHTWEIGHTING & 360 STUDIO (MONTH 4) -->
-    <div class="prompt-card" style="margin-bottom: 16px;">
-      <div class="prompt-header">
-        <h2>🔬 CAE Physics (Gmsh Tet4 FEA + SIMP Lightweighting) &amp; 360° Studio</h2>
-        <span style="font-size: 12px; color: var(--accent-emerald);" id="cae-status-chip">Probing Gmsh / CalculiX / BlenderMCP...</span>
-      </div>
-      <div style="display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; align-items: start; margin-top: 8px;">
-        <div style="background: #0d131f; border: 1px solid #1a2333; border-radius: 8px; padding: 10px;">
-          <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px;">
-            <div>
-              <label style="font-size: 10px; color: var(--text-muted); display: block; margin-bottom: 3px;">Load Case</label>
-              <select id="cae-load-case" class="prompt-input" style="padding: 6px 8px; width: 100%;">
-                <option value="cantilever_z">Cantilever Bending (-Z)</option>
-                <option value="compression_z">Axial Compression (-Z)</option>
-                <option value="tensile_x">Uniaxial Tension (+X)</option>
-              </select>
-            </div>
-            <div>
-              <label style="font-size: 10px; color: var(--text-muted); display: block; margin-bottom: 3px;">Force (N) / Heat (W)</label>
-              <input type="number" id="cae-load-val" class="prompt-input" value="800" min="10" max="50000" step="50" style="padding: 6px 8px; width: 100%;">
-            </div>
-            <div>
-              <label style="font-size: 10px; color: var(--text-muted); display: block; margin-bottom: 3px;">Target Mass Cut (%)</label>
-              <input type="number" id="cae-target-cut" class="prompt-input" value="28" min="5" max="45" step="1" style="padding: 6px 8px; width: 100%;">
-            </div>
-          </div>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;">
-            <button class="btn" type="button" onclick="runCaeAnalysis('structural')">🔥 3D Stress FEA</button>
-            <button class="btn btn-secondary" type="button" onclick="runCaeAnalysis('thermal')">🌡️ Thermal FEA</button>
-            <button class="btn btn-secondary" type="button" onclick="runSimpLightweight()">🪶 SIMP Lightweight</button>
-            <button class="btn btn-secondary" type="button" onclick="runStudioTurntable()">🎬 360° Studio GIF</button>
-            <button class="btn btn-secondary" type="button" onclick="runCamBundle()">📦 CAM + Blueprint ZIP</button>
-            <button class="btn btn-secondary" type="button" onclick="runAutoLoopPrompt()">🔁 Closed-Loop AI</button>
-            <button class="btn btn-secondary" type="button" onclick="runBenchmarkSuite()">📊 214-Case Benchmark</button>
-          </div>
-          <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; padding: 8px; background: #070a10; border: 1px solid #1e293b; border-radius: 6px;">
-            <span style="font-size: 10px; font-family: var(--font-mono); color: var(--accent-cyan); align-self: center; margin-right: 4px;">FUSION VIEWPORT:</span>
-            <button class="pill-btn" type="button" onclick="runFusionAction('play_kinematics', {steps: 24, sweep_deg: 360})">▶ Play Motion</button>
-            <button class="pill-btn" type="button" onclick="runFusionAction('turntable_orbit', {steps: 36})">🔄 360° Fusion Orbit</button>
-            <button class="pill-btn" type="button" onclick="runFusionAction('section_cut', {})">✂️ Section Cutaway</button>
-            <button class="pill-btn" type="button" onclick="runFusionAction('clear_overlays', {})">🧹 Clear Overlays</button>
-          </div>
-          <div id="cae-report-box" style="font-family: var(--font-mono); font-size: 11px; color: #cbd5e1; background: #060910; border: 1px solid #1e293b; border-radius: 6px; padding: 8px;">
-            Build any assembly or click "🔥 3D Stress FEA" to mesh .STEP into C3D4 tetrahedra, inspect rainbow von Mises stress in the 3D viewport above, or carve SIMP mass-reduction pockets.
-          </div>
-        </div>
-        <div style="background: #060910; border: 1px solid #1a2333; border-radius: 8px; padding: 8px; text-align: center; min-height: 175px; display: flex; flex-direction: column; justify-content: center; align-items: center;">
-          <div style="font-size: 10px; font-family: var(--font-mono); color: var(--text-muted); margin-bottom: 6px;">360° CYCLES / SHADED TURNTABLE PREVIEW</div>
-          <img id="studio-gif-preview" alt="360 Turntable" style="max-width: 100%; max-height: 185px; border-radius: 6px; display: none; border: 1px solid #27354a;">
-          <div id="studio-gif-empty" style="font-size: 11px; color: #475569; font-family: var(--font-mono);">Click "🎬 360° Studio GIF" to render turntable + Cycles script</div>
-        </div>
-      </div>
-    </div>
-
-    <!-- MAIN 3-COL WORKBENCH -->
-    <div class="grid-workbench">
-
-      <!-- LEFT: PARAMETER CONTROLS & TOPOLOGY SWITCHER -->
-      <div class="panel">
-        <div class="panel-header">
-          <div class="panel-title">📐 Parametric Controls</div>
-          <span style="font-size: 11px; color: var(--accent-cyan); font-family: var(--font-mono);">Units: mm</span>
-        </div>
-
-        <!-- TOPOLOGY SELECTOR -->
-        <div>
-          <div style="font-size: 11px; font-family: var(--font-mono); color: var(--text-muted); margin-bottom: 6px;">CAD TOPOLOGY (shape_type):</div>
-          <div class="topology-selector">
-            <div class="top-opt-btn active" id="btn-top-flange" onclick="setTopology('circular_flange')">circular_flange</div>
-            <div class="top-opt-btn" id="top-lbracket" onclick="setTopology('l_bracket')">l_bracket</div>
-            <div class="top-opt-btn" id="top-slotted" onclick="setTopology('slotted_plate')">slotted_plate</div>
-            <div class="top-opt-btn" id="top-rect" onclick="setTopology('rectangular_plate')">rectangular_plate</div>
-          </div>
-        </div>
-
-        <!-- ARBITRARY BOLT COUNT SLIDER (2 to 16) -->
-        <div class="slider-card" id="card-bolt-count">
-          <div class="slider-labels">
-            <span class="slider-name">Bolt Count (PCD: 2 to 16)</span>
-            <input type="number" id="num-bolt-count" class="slider-val-box" min="2" max="16" step="1" value="4" onchange="syncInputToBoltSlider()">
-          </div>
-          <input type="range" id="slide-bolt-count" min="2" max="16" step="1" value="4" oninput="syncBoltSliderToInput()">
-        </div>
-
-        <!-- WIDTH / FLANGE OD -->
-        <div class="slider-card">
-          <div class="slider-labels">
-            <span class="slider-name" id="lbl-dim-width">Width / Flange OD (X)</span>
-            <input type="number" id="num-width" class="slider-val-box" min="10" max="500" step="0.5" value="115" onchange="syncInputToSlider('width')">
-          </div>
-          <input type="range" id="slide-width" min="10" max="500" step="0.5" value="115" oninput="syncSliderToInput('width')">
-        </div>
-
-        <!-- LENGTH -->
-        <div class="slider-card">
-          <div class="slider-labels">
-            <span class="slider-name" id="lbl-dim-length">Length / Bracket Base (Y)</span>
-            <input type="number" id="num-length" class="slider-val-box" min="10" max="500" step="0.5" value="115" onchange="syncInputToSlider('length')">
-          </div>
-          <input type="range" id="slide-length" min="10" max="500" step="0.5" value="115" oninput="syncSliderToInput('length')">
-        </div>
-
-        <!-- DEPTH -->
-        <div class="slider-card">
-          <div class="slider-labels">
-            <span class="slider-name">Depth / Thickness (Z)</span>
-            <input type="number" id="num-depth" class="slider-val-box" min="1" max="100" step="0.5" value="14" onchange="syncInputToSlider('depth')">
-          </div>
-          <input type="range" id="slide-depth" min="1" max="100" step="0.5" value="14" oninput="syncSliderToInput('depth')">
-        </div>
-
-        <!-- CENTER BORE / SLOT WIDTH -->
-        <div class="slider-card">
-          <div class="slider-labels">
-            <span class="slider-name" id="lbl-dim-bore">Center Shaft Bore (Ø)</span>
-            <input type="number" id="num-bore" class="slider-val-box" min="0" max="250" step="0.5" value="35" onchange="syncInputToSlider('bore')">
-          </div>
-          <input type="range" id="slide-bore" min="0" max="250" step="0.5" value="35" oninput="syncSliderToInput('bore')">
-        </div>
-
-        <!-- FILLET RADIUS -->
-        <div class="slider-card">
-          <div class="slider-labels">
-            <span class="slider-name">Fillet Radius (R)</span>
-            <input type="number" id="num-fillet" class="slider-val-box" min="0" max="60" step="0.5" value="8" onchange="syncInputToSlider('fillet')">
-          </div>
-          <input type="range" id="slide-fillet" min="0" max="60" step="0.5" value="8" oninput="syncSliderToInput('fillet')">
-        </div>
-
-        <!-- TRANSMISSION SETTINGS -->
-        <div class="toggle-row">
-          <span>Auto-Stream to TCP 9876 on Change:</span>
-          <input type="checkbox" id="chk-auto-send" checked>
-        </div>
-
-        <button class="btn" onclick="runValidation(true)">
-          <span>🚀 Transmit to Fusion 360 (TCP:9876)</span>
-        </button>
-      </div>
-
-      <!-- CENTER: 2D CAD VIEW & VALIDATION BANNER -->
-      <div class="panel">
-        <div class="panel-header">
-          <div class="panel-title">🛡️ Shapely Pre-Flight Validation & Orthographic View</div>
-          <span style="font-size: 11px; color: var(--text-muted); font-family: var(--font-mono);" id="clearance-margin-stat">Margin: --</span>
-        </div>
-
-        <!-- VALIDATION STATUS BANNER -->
-        <div class="validation-banner valid" id="val-banner">
-          <div class="val-headline" id="val-headline">
-            <span>✅ PRE-FLIGHT VALIDATION PASSED</span>
-          </div>
-          <div class="val-details" id="val-details">
-            Shapely 2D geometry verified: Non-negative dimensions, minimum 2.0mm safety wall margin compliant, valid non-overlapping corner fillets.
-          </div>
-        </div>
-
-        <!-- INTERACTIVE SVG CAD VIEWPORT -->
-        <div class="cad-viewport" id="viewport-container">
-          <div class="cad-overlay-badge" id="cad-topology-badge">TOPOLOGY: CIRCULAR_FLANGE</div>
-          <svg id="cad-svg" width="100%" height="100%" style="overflow: visible;"></svg>
-          <div class="cad-legend">
-            <div class="legend-item"><div class="legend-box" style="background: rgba(56, 189, 248, 0.4); border: 1px solid #38bdf8;"></div> Outer Boundary</div>
-            <div class="legend-item"><div class="legend-box" style="background: rgba(16, 185, 129, 0.2); border: 1px solid #10b981;"></div> Bores / Slots</div>
-            <div class="legend-item"><div class="legend-box" style="background: transparent; border: 1px dashed #f59e0b;"></div> 2mm Margin Zone</div>
-          </div>
-        </div>
-      </div>
-
-      <!-- RIGHT: TELEMETRY & JSON FEATURE DAG -->
-      <div class="panel">
-        <div class="panel-header">
-          <div class="panel-title">📊 Aluminum 6061 Telemetry & Feature DAG</div>
-          <span style="font-size: 11px; color: var(--accent-emerald); font-family: var(--font-mono);">ρ = 2.70 g/cm³</span>
-        </div>
-
-        <!-- TELEMETRY CARDS -->
-        <div class="telemetry-grid">
-          <div class="telemetry-card">
-            <div class="telem-label">Al 6061 Mass</div>
-            <div class="telem-val"><span id="tel-mass">345.2</span><span class="telem-unit">g</span></div>
-            <div style="font-size: 10px; color: var(--text-muted);"><span id="tel-mass-kg">0.3452</span> kg</div>
-          </div>
-          <div class="telemetry-card">
-            <div class="telem-label">Net Volume</div>
-            <div class="telem-val"><span id="tel-vol">127.8</span><span class="telem-unit">cm³</span></div>
-            <div style="font-size: 10px; color: var(--text-muted);"><span id="tel-vol-mm">127,850</span> mm³</div>
-          </div>
-          <div class="telemetry-card">
-            <div class="telem-label">Total Surface Area</div>
-            <div class="telem-val"><span id="tel-area">234.5</span><span class="telem-unit">cm²</span></div>
-            <div style="font-size: 10px; color: var(--text-muted);">Face & internal walls</div>
-          </div>
-          <div class="telemetry-card">
-            <div class="telem-label">Min Wall Margin</div>
-            <div class="telem-val"><span id="tel-margin">22.5</span><span class="telem-unit">mm</span></div>
-            <div style="font-size: 10px; color: var(--accent-emerald);">Safety Limit ≥ 2.0 mm</div>
-          </div>
-        </div>
-
-        <!-- SOCKET LOG CARD -->
-        <div class="socket-status-box">
-          <div class="socket-headline">
-            <span>Autodesk Fusion 360 Bridge (127.0.0.1:9876)</span>
-            <span id="socket-badge" style="font-family: var(--font-mono); font-size: 11px; color: var(--accent-amber);">STANDBY</span>
-          </div>
-          <div style="font-size: 11px; color: var(--text-muted);" id="socket-msg">
-            Waiting for validation trigger...
-          </div>
-        </div>
-
-        <!-- JSON FEATURE DAG CODE BLOCK -->
-        <div class="dag-container">
-          <div class="dag-bar">
-            <span>JSON FEATURE DAG (AUTODESK FUSION 360 TARGET)</span>
-            <button class="btn btn-secondary" style="padding: 2px 8px; font-size: 10px;" onclick="copyDAG()">Copy JSON</button>
-          </div>
-          <pre class="json-view" id="dag-json">// JSON Feature DAG will appear here...</pre>
-        </div>
-      </div>
-
-    </div>
-  </div>
-
-  <script>
-    let currentDAG = null;
-    let debounceTimer = null;
-    let vlmTimerInterval = null;
-    let vlmStartTime = 0;
-    let currentShapeType = "circular_flange";
-    let currentBoltCount = 4;
-    let currentUploadedImageBase64 = null;
-
-    function getParams() {
-      return {
-        width: parseFloat(document.getElementById('slide-width').value) || 0,
-        length: parseFloat(document.getElementById('slide-length').value) || 0,
-        depth: parseFloat(document.getElementById('slide-depth').value) || 0,
-        center_bore: parseFloat(document.getElementById('slide-bore').value) || 0,
-        fillet: parseFloat(document.getElementById('slide-fillet').value) || 0,
-        shape_type: currentShapeType,
-        bolt_count: currentBoltCount,
-        send_socket: document.getElementById('chk-auto-send').checked
-      };
-    }
-
-    function setParams(p) {
-      if (p.width !== undefined) {
-        document.getElementById('slide-width').value = p.width;
-        document.getElementById('num-width').value = p.width;
-      }
-      if (p.length !== undefined) {
-        document.getElementById('slide-length').value = p.length;
-        document.getElementById('num-length').value = p.length;
-      }
-      if (p.depth !== undefined) {
-        document.getElementById('slide-depth').value = p.depth;
-        document.getElementById('num-depth').value = p.depth;
-      }
-      if (p.center_bore !== undefined) {
-        document.getElementById('slide-bore').value = p.center_bore;
-        document.getElementById('num-bore').value = p.center_bore;
-      }
-      if (p.fillet !== undefined) {
-        document.getElementById('slide-fillet').value = p.fillet;
-        document.getElementById('num-fillet').value = p.fillet;
-      }
-      if (p.shape_type) {
-        updateTopologyButtons(p.shape_type);
-      }
-      if (p.bolt_count !== undefined) {
-        setBoltCount(p.bolt_count);
-      }
-      runValidation(document.getElementById('chk-auto-send').checked);
-    }
-
-    function setTopology(top) {
-      updateTopologyButtons(top);
-      runValidation(document.getElementById('chk-auto-send').checked);
-    }
-
-    function updateTopologyButtons(top) {
-      currentShapeType = top;
-      document.querySelectorAll('.top-opt-btn').forEach(b => {
-        if (b.id.startsWith('btn-top-') || b.id.startsWith('top-')) b.classList.remove('active');
-      });
-      const mapping = {
-        'circular_flange': 'btn-top-flange',
-        'l_bracket': 'top-lbracket',
-        'slotted_plate': 'top-slotted',
-        'rectangular_plate': 'top-rect'
-      };
-      const activeEl = document.getElementById(mapping[top]);
-      if (activeEl) activeEl.classList.add('active');
-
-      document.getElementById('cad-topology-badge').innerText = `TOPOLOGY: ${top.toUpperCase()}`;
-      document.getElementById('hud-topology-val').innerText = top;
-
-      const boltCard = document.getElementById('card-bolt-count');
-      if (boltCard) {
-        boltCard.style.display = (top === 'circular_flange') ? 'flex' : 'none';
-      }
-
-      if (top === 'circular_flange') {
-        document.getElementById('lbl-dim-width').innerText = 'Flange OD (Ø mm)';
-        document.getElementById('lbl-dim-length').innerText = 'Secondary Span (mm)';
-        document.getElementById('lbl-dim-bore').innerText = 'Center Shaft Bore (Ø mm)';
-      } else if (top === 'l_bracket') {
-        document.getElementById('lbl-dim-width').innerText = 'Vertical Leg Height (mm)';
-        document.getElementById('lbl-dim-length').innerText = 'Horizontal Foot Base (mm)';
-        document.getElementById('lbl-dim-bore').innerText = 'Mounting Bore (Ø mm)';
-      } else if (top === 'slotted_plate') {
-        document.getElementById('lbl-dim-width').innerText = 'Plate Width (X mm)';
-        document.getElementById('lbl-dim-length').innerText = 'Slider Length (Y mm)';
-        document.getElementById('lbl-dim-bore').innerText = 'Slot Width (Clearance mm)';
-      } else {
-        document.getElementById('lbl-dim-width').innerText = 'Plate Width (X mm)';
-        document.getElementById('lbl-dim-length').innerText = 'Plate Length (Y mm)';
-        document.getElementById('lbl-dim-bore').innerText = 'Center Bore (Ø mm)';
-      }
-    }
-
-    // ARBITRARY BOLT COUNT SLIDER (2 to 16)
-    function setBoltCount(cnt) {
-      currentBoltCount = Math.max(2, Math.min(32, parseInt(cnt) || 4));
-      document.getElementById('slide-bolt-count').value = currentBoltCount;
-      document.getElementById('num-bolt-count').value = currentBoltCount;
-    }
-
-    function syncBoltSliderToInput() {
-      const val = parseInt(document.getElementById('slide-bolt-count').value) || 4;
-      currentBoltCount = val;
-      document.getElementById('num-bolt-count').value = val;
-      debouncedValidation();
-    }
-
-    function syncInputToBoltSlider() {
-      let val = parseInt(document.getElementById('num-bolt-count').value) || 4;
-      val = Math.max(2, Math.min(32, val));
-      currentBoltCount = val;
-      document.getElementById('slide-bolt-count').value = val;
-      document.getElementById('num-bolt-count').value = val;
-      debouncedValidation();
-    }
-
-    function syncSliderToInput(name) {
-      const s = document.getElementById('slide-' + name);
-      const n = document.getElementById('num-' + name);
-      n.value = s.value;
-      debouncedValidation();
-    }
-
-    function syncInputToSlider(name) {
-      const s = document.getElementById('slide-' + name);
-      const n = document.getElementById('num-' + name);
-      s.value = n.value;
-      debouncedValidation();
-    }
-
-    function debouncedValidation() {
-      clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => {
-        runValidation(document.getElementById('chk-auto-send').checked);
-      }, 80);
-    }
-
-    // MULTI-MODAL SKETCH IMAGE UPLOAD
-    function handleSketchUpload(e) {
-      const file = e.target.files[0];
-      if (!file) return;
-
-      const reader = new FileReader();
-      reader.onload = function(evt) {
-        currentUploadedImageBase64 = evt.target.result;
-        document.getElementById('sketch-thumb').src = currentUploadedImageBase64;
-        document.getElementById('sketch-preview-box').classList.add('has-img');
-      };
-      reader.readAsDataURL(file);
-    }
-
-    function clearSketchUpload() {
-      currentUploadedImageBase64 = null;
-      document.getElementById('sketch-file-input').value = '';
-      document.getElementById('sketch-preview-box').classList.remove('has-img');
-    }
-
-    async function runValidation(sendSocket = true) {
-      const params = getParams();
-      params.send_socket = sendSocket;
-
-      renderCADPreview(params);
-
-      try {
-        const res = await fetch('/api/validate-and-send', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(params)
-        });
-        const data = await res.json();
-        const v = data.validation;
-
-        const banner = document.getElementById('val-banner');
-        const headline = document.getElementById('val-headline');
-        const details = document.getElementById('val-details');
-        const clearanceLabel = document.getElementById('clearance-margin-stat');
-
-        if (v.valid) {
-          banner.className = 'validation-banner valid';
-          headline.innerHTML = `<span>✅ PRE-FLIGHT VALIDATION PASSED (${params.shape_type})</span>`;
-          
-          let det = `Shapely topology check passed. Wall clearance margin: ${v.margin_mm !== null ? v.margin_mm.toFixed(2) + ' mm' : 'N/A'} (>= 2.0mm required).`;
-          if (v.warnings && v.warnings.length > 0) {
-            det += `<br><span style="color:#fcd34d;">⚠️ Warning: ${v.warnings.join(' ')}</span>`;
-          }
-          details.innerHTML = det;
-          clearanceLabel.innerText = `Margin: ${v.margin_mm !== null ? v.margin_mm.toFixed(1) + 'mm' : 'N/A'}`;
-
-          const t = v.telemetry;
-          document.getElementById('tel-mass').innerText = t.mass_g.toFixed(1);
-          document.getElementById('tel-mass-kg').innerText = t.mass_kg.toFixed(4);
-          document.getElementById('tel-vol').innerText = t.net_volume_cm3.toFixed(1);
-          document.getElementById('tel-vol-mm').innerText = Math.round(t.net_volume_mm3).toLocaleString();
-          document.getElementById('tel-area').innerText = t.surface_area_cm2.toFixed(1);
-          document.getElementById('tel-margin').innerText = t.margin_clearance_mm !== null ? t.margin_clearance_mm.toFixed(1) : '--';
-
-          currentDAG = v.dag;
-          document.getElementById('dag-json').innerText = JSON.stringify(v.dag, null, 2);
-
-          if (data.socket_status) {
-            updateSocketUI(data.socket_status);
-          }
-        } else {
-          banner.className = 'validation-banner invalid';
-          headline.innerHTML = `<span>🚫 PRE-FLIGHT VALIDATION BLOCKED (${params.shape_type})</span>`;
-          details.innerHTML = v.errors.map(e => `• ${e}`).join('<br>');
-          clearanceLabel.innerText = 'Margin: VIOLATION';
-
-          document.getElementById('tel-mass').innerText = '0.0';
-          document.getElementById('tel-vol').innerText = '0.0';
-          document.getElementById('tel-area').innerText = '0.0';
-          document.getElementById('tel-margin').innerText = v.margin_mm !== null ? v.margin_mm.toFixed(1) : 'FAIL';
-
-          currentDAG = null;
-          document.getElementById('dag-json').innerText = '// Pre-flight check blocked DAG generation due to geometric rule violation.';
-
-          if (sendSocket) {
-            document.getElementById('socket-badge').innerText = 'BLOCKED (INVALID CAD)';
-            document.getElementById('socket-badge').style.color = '#f43f5e';
-            document.getElementById('socket-msg').innerText = 'Geometric violation detected by Shapely. Socket transmission suppressed for safety.';
-          }
-        }
-
-      } catch (err) {
-        console.error("Validation error:", err);
-      }
-    }
-
-    function updateSocketUI(sock) {
-      const badge = document.getElementById('socket-badge');
-      const msg = document.getElementById('socket-msg');
-      const dot = document.getElementById('dot-fusion');
-      const label = document.getElementById('label-fusion');
-
-      if (sock.success) {
-        badge.innerText = 'STREAMED (TCP 9876)';
-        badge.style.color = '#10b981';
-        msg.innerText = `${sock.message} at ${new Date().toLocaleTimeString()}`;
-        dot.className = 'status-dot online';
-        label.innerText = 'Online / Active';
-      } else {
-        badge.innerText = 'STANDBY (OFFLINE)';
-        badge.style.color = '#f59e0b';
-        msg.innerText = `${sock.message} (Will stream when Fusion 360 script launches).`;
-        dot.className = 'status-dot fallback';
-        label.innerText = 'Standby (Port 9876)';
-      }
-    }
-
-    function updateDecompositionHUD(data) {
-      if (data.product_title) {
-        document.getElementById('hud-product-title').innerText = data.product_title;
-      }
-      if (data.assembly_complexity) {
-        document.getElementById('hud-complexity-val').innerText = data.assembly_complexity;
-      }
-      if (data.recommended_material) {
-        document.getElementById('hud-material-val').innerText = data.recommended_material;
-      }
-      if (data.shape_type) {
-        updateTopologyButtons(data.shape_type);
-      }
-      if (data.bolt_count !== undefined) {
-        setBoltCount(data.bolt_count);
-      }
-
-      const bomBody = document.getElementById('bom-table-body');
-      if (data.required_components && data.required_components.length > 0) {
-        let bHtml = '';
-        data.required_components.forEach(c => {
-          bHtml += `<tr>
-            <td style="font-weight: 600; color: #fff;">${escapeHtml(c.part_name)}</td>
-            <td style="font-family: var(--font-mono); color: var(--accent-cyan);">${c.qty}</td>
-            <td style="font-size: 11px;">${escapeHtml(c.dimensions_spec)}</td>
-            <td style="font-size: 11px; font-family: var(--font-mono); color: #94a3b8;">${escapeHtml(c.cad_feature_ops)}</td>
-          </tr>`;
-        });
-        bomBody.innerHTML = bHtml;
-      }
-
-      const dimBody = document.getElementById('dim-table-body');
-      if (data.required_dimensions && data.required_dimensions.length > 0) {
-        let dHtml = '';
-        data.required_dimensions.forEach(d => {
-          dHtml += `<tr>
-            <td style="font-weight: 600; color: #fff;">${escapeHtml(d.parameter)}</td>
-            <td style="font-family: var(--font-mono); color: var(--accent-cyan); font-weight: 700;">${d.value_mm} mm</td>
-            <td style="font-family: var(--font-mono); font-size: 11px; color: #a7f3d0; font-weight: 600;">${escapeHtml(d.tolerance)}</td>
-            <td style="font-size: 11px; color: var(--text-muted);">${escapeHtml(d.constraint_rule)}</td>
-          </tr>`;
-        });
-        dimBody.innerHTML = dHtml;
-      }
-    }
-
-    function escapeHtml(str) {
-      if (!str) return '';
-      return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    }
-
-    async function parsePrompt() {
-      const input = document.getElementById('prompt-input');
-      const prompt = input.value.trim();
-      if (!prompt && !currentUploadedImageBase64) return;
-
-      const btn = document.getElementById('btn-parse-prompt');
-      const origText = btn.innerHTML;
-      btn.innerHTML = '<span>⏳ Processing VLM...</span>';
-
-      const errBanner = document.getElementById('banner-ollama-err');
-      errBanner.classList.remove('show');
-
-      // START LIVE VLM PROGRESS BANNER & TIMER
-      const progBanner = document.getElementById('banner-vlm-progress');
-      const timerLabel = document.getElementById('vlm-timer');
-      progBanner.classList.add('show');
-      vlmStartTime = Date.now();
-      timerLabel.innerText = '0.0s';
-
-      clearInterval(vlmTimerInterval);
-      vlmTimerInterval = setInterval(() => {
-        const sec = ((Date.now() - vlmStartTime) / 1000).toFixed(1);
-        timerLabel.innerText = `${sec}s`;
-      }, 100);
-
-      try {
-        const res = await fetch('/api/parse-prompt', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            prompt: prompt,
-            image_base64: currentUploadedImageBase64,
-            current_params: getParams()
-          })
-        });
-        const data = await res.json();
-        const elapsedTotal = ((Date.now() - vlmStartTime) / 1000).toFixed(1);
-
-        clearInterval(vlmTimerInterval);
-        progBanner.classList.remove('show');
-
-        if (!data.success) {
-          errBanner.classList.add('show');
-          document.getElementById('msg-ollama-err').innerText = `${data.error} Instruction: ${data.instruction || "Run 'ollama serve' in your terminal."}`;
-          return;
-        }
-
-        // Show Completed in X.Xs badge
-        document.getElementById('prompt-engine-label').innerHTML = `<span style="color: #6ee7b7; font-weight: 700;">✅ Completed in ${elapsedTotal}s</span> (${data.source})`;
-        
-        updateDecompositionHUD(data);
-
-        const baseParams = data.primary_part_params || data.params;
-        if (baseParams) {
-          setParams(baseParams);
-        }
-      } catch (err) {
-        clearInterval(vlmTimerInterval);
-        progBanner.classList.remove('show');
-        console.error("VLM Inference Error:", err);
-        errBanner.classList.add('show');
-        document.getElementById('msg-ollama-err').innerText = `Network/HTTP error reaching backend: ${err}. Ensure server and Ollama are active.`;
-      } finally {
-        btn.innerHTML = origText;
-      }
-    }
-
-    function selectProductPreset(promptText, pillKey) {
-      document.querySelectorAll('.pill-btn').forEach(b => b.classList.remove('active'));
-      const activeBtn = document.getElementById('pill-' + pillKey);
-      if (activeBtn) activeBtn.classList.add('active');
-
-      document.getElementById('prompt-input').value = promptText;
-      parsePrompt();
-    }
-
-    function copyDAG() {
-      if (!currentDAG) return;
-      navigator.clipboard.writeText(JSON.stringify(currentDAG, null, 2)).then(() => {
-        alert("JSON Feature DAG copied to clipboard!");
-      });
-    }
-
-    // ----------------------------------------------------
-    // LIVE 2D CAD SVG RENDERER (ARBITRARY BOLT COUNT)
-    // ----------------------------------------------------
-    function renderCADPreview(p) {
-      const svg = document.getElementById('cad-svg');
-      const container = document.getElementById('viewport-container');
-      const W = container.clientWidth || 500;
-      const H = container.clientHeight || 420;
-      svg.setAttribute('viewBox', `${-W/2} ${-H/2} ${W} ${H}`);
-
-      let html = '';
-
-      html += `<line x1="${-W/2}" y1="0" x2="${W/2}" y2="0" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>`;
-      html += `<line x1="0" y1="${-H/2}" x2="0" y2="${H/2}" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>`;
-
-      // 1. CIRCULAR_FLANGE (ARBITRARY BOLT COUNT: 2 to 16)
-      if (p.shape_type === 'circular_flange') {
-        const dia = p.width || 100;
-        const scale = Math.min((W * 0.72) / dia, (H * 0.72) / dia);
-        const r_outer = (dia / 2.0) * scale;
-        const r_bore = (p.center_bore / 2.0) * scale;
-        const r_margin = (p.center_bore / 2.0 + 2.0) * scale;
-
-        html += `<circle cx="0" cy="0" r="${r_outer}" fill="rgba(56, 189, 248, 0.12)" stroke="#38bdf8" stroke-width="2.5" />`;
-
-        const pcd_mm = (dia + p.center_bore) / 2.0;
-        const pcd_r = (pcd_mm / 2.0) * scale;
-        html += `<circle cx="0" cy="0" r="${pcd_r}" fill="none" stroke="rgba(56, 189, 248, 0.45)" stroke-width="1.2" stroke-dasharray="5,4" />`;
-
-        // Render EXACT arbitrary bolt count (e.g. 2, 4, 6, 8, 9, 12, 16)
-        const count = Math.max(2, parseInt(p.bolt_count) || 4);
-        const bolt_dia_mm = Math.min(14.0, Math.max(4.0, (dia - p.center_bore) / (count * 0.8 + 2.0)));
-        const bolt_r = (bolt_dia_mm / 2.0) * scale;
-        const bolt_margin_r = (bolt_dia_mm / 2.0 + 2.0) * scale;
-
-        for (let i = 0; i < count; i++) {
-          const angle = (2.0 * Math.PI * i) / count - (Math.PI / 2.0); // start at top (12 o'clock)
-          const bx = pcd_r * Math.cos(angle);
-          const by = pcd_r * Math.sin(angle);
-
-          html += `<circle cx="${bx}" cy="${by}" r="${bolt_margin_r}" fill="none" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="3,3" />`;
-          html += `<circle cx="${bx}" cy="${by}" r="${bolt_r}" fill="rgba(16, 185, 129, 0.35)" stroke="#10b981" stroke-width="1.5" />`;
-          html += `<line x1="${bx - bolt_r * 1.3}" y1="${by}" x2="${bx + bolt_r * 1.3}" y2="${by}" stroke="#10b981" stroke-width="0.8"/>`;
-          html += `<line x1="${bx}" y1="${by - bolt_r * 1.3}" x2="${bx}" y2="${by + bolt_r * 1.3}" stroke="#10b981" stroke-width="0.8"/>`;
-        }
-
-        if (p.center_bore > 0) {
-          html += `<circle cx="0" cy="0" r="${r_margin}" fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="5,4"/>`;
-          html += `<circle cx="0" cy="0" r="${r_bore}" fill="rgba(16, 185, 129, 0.25)" stroke="#10b981" stroke-width="2"/>`;
-          html += `<line x1="${-r_bore * 1.4}" y1="0" x2="${r_bore * 1.4}" y2="0" stroke="#10b981" stroke-width="1"/>`;
-          html += `<line x1="0" y1="${-r_bore * 1.4}" x2="0" y2="${r_bore * 1.4}" stroke="#10b981" stroke-width="1"/>`;
-        }
-
-        html += `<text x="0" y="${-r_outer - 14}" fill="#38bdf8" font-size="12" font-family="var(--font-mono)" text-anchor="middle">Flange OD: Ø ${dia} mm</text>`;
-        html += `<text x="0" y="${r_bore + 18}" fill="#10b981" font-size="11" font-family="var(--font-mono)" text-anchor="middle">Shaft Bore: Ø ${p.center_bore} mm</text>`;
-        html += `<text x="0" y="${r_outer + 20}" fill="#7dd3fc" font-size="11" font-family="var(--font-mono)" text-anchor="middle">${count}x Bolt Circle (PCD: ${pcd_mm.toFixed(1)} mm)</text>`;
-
-      // 2. L_BRACKET
-      } else if (p.shape_type === 'l_bracket') {
-        const L1 = p.width || 50;
-        const L2 = p.length || 50;
-        const T = Math.max(3.0, Math.min(p.depth || 4, Math.min(L1, L2) * 0.35));
-
-        const scale = Math.min((W * 0.65) / L2, (H * 0.65) / L1);
-        const l1s = L1 * scale;
-        const l2s = L2 * scale;
-        const ts = T * scale;
-
-        const x0 = -l2s / 2.0;
-        const y0 = l1s / 2.0;
-
-        const pts = [
-          `${x0},${y0}`,
-          `${x0 + l2s},${y0}`,
-          `${x0 + l2s},${y0 - ts}`,
-          `${x0 + ts},${y0 - ts}`,
-          `${x0 + ts},${y0 - l1s}`,
-          `${x0},${y0 - l1s}`
-        ].join(' ');
-
-        html += `<polygon points="${pts}" fill="rgba(56, 189, 248, 0.15)" stroke="#38bdf8" stroke-width="2.5" stroke-linejoin="round" />`;
-
-        const hole_dia = Math.max(4.0, Math.min(p.center_bore > 0 ? p.center_bore : 8.0, T * 0.7));
-        const hr = (hole_dia / 2.0) * scale;
-        const hmr = (hole_dia / 2.0 + 2.0) * scale;
-
-        const h1x = x0 + ts / 2.0;
-        const h1y = y0 - l1s * 0.55;
-        html += `<circle cx="${h1x}" cy="${h1y}" r="${hmr}" fill="none" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="3,3" />`;
-        html += `<circle cx="${h1x}" cy="${h1y}" r="${hr}" fill="rgba(16, 185, 129, 0.35)" stroke="#10b981" stroke-width="1.5" />`;
-
-        const h2x = x0 + l2s * 0.6;
-        const h2y = y0 - ts / 2.0;
-        html += `<circle cx="${h2x}" cy="${h2y}" r="${hmr}" fill="none" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="3,3" />`;
-        html += `<circle cx="${h2x}" cy="${h2y}" r="${hr}" fill="rgba(16, 185, 129, 0.35)" stroke="#10b981" stroke-width="1.5" />`;
-
-        html += `<text x="${x0 - 10}" y="0" fill="#38bdf8" font-size="11" font-family="var(--font-mono)" text-anchor="end">Height: ${L1} mm</text>`;
-        html += `<text x="0" y="${y0 + 16}" fill="#38bdf8" font-size="11" font-family="var(--font-mono)" text-anchor="middle">Base Leg: ${L2} mm</text>`;
-        html += `<text x="${x0 + ts + 8}" y="${y0 - ts - 8}" fill="#f59e0b" font-size="10" font-family="var(--font-mono)">Thick: ${T.toFixed(1)} mm</text>`;
-        html += `<text x="0" y="${y0 - l1s - 12}" fill="#10b981" font-size="11" font-family="var(--font-mono)" text-anchor="middle">Mounting Bores: Ø ${hole_dia.toFixed(1)} mm</text>`;
-
-      // 3. SLOTTED_PLATE
-      } else if (p.shape_type === 'slotted_plate') {
-        const pw_raw = p.width || 120;
-        const pl_raw = p.length || 80;
-        const scale = Math.min((W * 0.72) / pw_raw, (H * 0.72) / pl_raw);
-        const pw = pw_raw * scale;
-        const pl = pl_raw * scale;
-        const pr = Math.min(p.fillet * scale, Math.min(pw, pl) / 2);
-
-        html += `<rect x="${-pw/2}" y="${-pl/2}" width="${pw}" height="${pl}" rx="${pr}" ry="${pr}" fill="rgba(56, 189, 248, 0.12)" stroke="#38bdf8" stroke-width="2.5" />`;
-
-        const slot_w_mm = Math.max(6.0, Math.min(p.center_bore > 0 ? p.center_bore : 12.0, pw_raw * 0.25));
-        const slot_len_mm = Math.max(slot_w_mm * 1.5, Math.min(pl_raw * 0.5, pl_raw - 20.0));
-        const sw = slot_w_mm * scale;
-        const sl = slot_len_mm * scale;
-        const dx = pw * 0.28;
-
-        const sw_margin = (slot_w_mm + 4.0) * scale;
-        const sl_margin = (slot_len_mm + 4.0) * scale;
-
-        html += `<rect x="${-dx - sw_margin/2}" y="${-sl_margin/2}" width="${sw_margin}" height="${sl_margin}" rx="${sw_margin/2}" ry="${sw_margin/2}" fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="5,4" />`;
-        html += `<rect x="${-dx - sw/2}" y="${-sl/2}" width="${sw}" height="${sl}" rx="${sw/2}" ry="${sw/2}" fill="rgba(16, 185, 129, 0.25)" stroke="#10b981" stroke-width="2" />`;
-        html += `<line x1="${-dx}" y1="${-sl*0.4}" x2="${-dx}" y2="${sl*0.4}" stroke="#10b981" stroke-width="1" stroke-dasharray="2,2"/>`;
-
-        html += `<rect x="${dx - sw_margin/2}" y="${-sl_margin/2}" width="${sw_margin}" height="${sl_margin}" rx="${sw_margin/2}" ry="${sw_margin/2}" fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="5,4" />`;
-        html += `<rect x="${dx - sw/2}" y="${-sl/2}" width="${sw}" height="${sl}" rx="${sw/2}" ry="${sw/2}" fill="rgba(16, 185, 129, 0.25)" stroke="#10b981" stroke-width="2" />`;
-        html += `<line x1="${dx}" y1="${-sl*0.4}" x2="${dx}" y2="${sl*0.4}" stroke="#10b981" stroke-width="1" stroke-dasharray="2,2"/>`;
-
-        html += `<text x="0" y="${-pl/2 - 12}" fill="#38bdf8" font-size="12" font-family="var(--font-mono)" text-anchor="middle">Width: ${pw_raw} mm</text>`;
-        html += `<text x="${pw/2 + 15}" y="0" fill="#38bdf8" font-size="12" font-family="var(--font-mono)" text-anchor="start" dominant-baseline="middle">Length: ${pl_raw} mm</text>`;
-        html += `<text x="0" y="${pl/2 + 20}" fill="#10b981" font-size="11" font-family="var(--font-mono)" text-anchor="middle">Dual Stadium Slots: 2x (Ø ${slot_w_mm.toFixed(1)} × ${slot_len_mm.toFixed(1)} mm stroke)</text>`;
-
-      // 4. RECTANGULAR_PLATE (DEFAULT)
-      } else {
-        const pw_raw = p.width || 100;
-        const pl_raw = p.length || 150;
-        const scale = Math.min((W * 0.72) / pw_raw, (H * 0.72) / pl_raw);
-        const pw = pw_raw * scale;
-        const pl = pl_raw * scale;
-        const pr = Math.min(p.fillet * scale, Math.min(pw, pl) / 2);
-        const pbore = p.center_bore * scale;
-        const pmargin = (p.center_bore + 4.0) * scale;
-
-        html += `<rect x="${-pw/2}" y="${-pl/2}" width="${pw}" height="${pl}" rx="${pr}" ry="${pr}" fill="rgba(56, 189, 248, 0.12)" stroke="#38bdf8" stroke-width="2.5" />`;
-
-        if (p.center_bore > 0) {
-          html += `<circle cx="0" cy="0" r="${pmargin/2}" fill="none" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="5,4"/>`;
-          html += `<circle cx="0" cy="0" r="${pbore/2}" fill="rgba(16, 185, 129, 0.25)" stroke="#10b981" stroke-width="2"/>`;
-          html += `<line x1="${-pbore*0.6}" y1="0" x2="${pbore*0.6}" y2="0" stroke="#10b981" stroke-width="1"/>`;
-          html += `<line x1="0" y1="${-pbore*0.6}" x2="0" y2="${pbore*0.6}" stroke="#10b981" stroke-width="1"/>`;
-        }
-
-        html += `<text x="0" y="${-pl/2 - 12}" fill="#38bdf8" font-size="12" font-family="var(--font-mono)" text-anchor="middle">Width: ${pw_raw} mm</text>`;
-        html += `<text x="${pw/2 + 15}" y="0" fill="#38bdf8" font-size="12" font-family="var(--font-mono)" text-anchor="start" dominant-baseline="middle">Length: ${pl_raw} mm</text>`;
-
-        if (p.center_bore > 0) {
-          html += `<text x="0" y="${pbore/2 + 18}" fill="#10b981" font-size="11" font-family="var(--font-mono)" text-anchor="middle">Ø ${p.center_bore} mm</text>`;
-        }
-        if (p.fillet > 0) {
-          html += `<text x="${-pw/2 + pr}" y="${-pl/2 + pr - 4}" fill="#f59e0b" font-size="10" font-family="var(--font-mono)" text-anchor="start">R ${p.fillet} mm</text>`;
-        }
-      }
-
-      svg.innerHTML = html;
-    }
-
-    let asmCatalog = [];
-    let currentDeptFilter = 'All';
-    let currentAsmDrivers = {};
-    let currentPartOverrides = {};
-    let currentPartVisibility = {};
-    let currentPreviewMeshes = [];
-    let orbitYaw = 0.65;
-    let orbitPitch = 0.45;
-    let orbitZoom = 1.0;
-    let asmAnimTimer = null;
-
-    function init3DCanvasOrbit() {
-      const canvas = document.getElementById('hud-3d-canvas');
-      if (!canvas) return;
-      let dragging = false, lx = 0, ly = 0;
-      canvas.addEventListener('mousedown', e => { dragging = true; lx = e.clientX; ly = e.clientY; canvas.style.cursor = 'grabbing'; });
-      window.addEventListener('mouseup', () => { dragging = false; canvas.style.cursor = 'grab'; });
-      window.addEventListener('mousemove', e => {
-        if (!dragging) return;
-        orbitYaw += (e.clientX - lx) * 0.01;
-        orbitPitch = Math.max(-1.45, Math.min(1.45, orbitPitch + (e.clientY - ly) * 0.01));
-        lx = e.clientX; ly = e.clientY;
-        render3DMeshCanvas();
-      });
-      canvas.addEventListener('wheel', e => {
-        e.preventDefault();
-        orbitZoom = Math.max(0.35, Math.min(3.5, orbitZoom * (e.deltaY > 0 ? 0.9 : 1.1)));
-        render3DMeshCanvas();
-      }, { passive: false });
-    }
-
-    function render3DMeshCanvas() {
-      const canvas = document.getElementById('hud-3d-canvas');
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      const W = canvas.width, H = canvas.height;
-      ctx.clearRect(0, 0, W, H);
-      ctx.fillStyle = '#070a10';
-      ctx.fillRect(0, 0, W, H);
-
-      if (!currentPreviewMeshes || currentPreviewMeshes.length === 0) {
-        ctx.fillStyle = '#475569';
-        ctx.font = '12px monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText('Click "Build + STEP" to render OpenCASCADE 3D B-Rep mesh', W / 2, H / 2);
-        return;
-      }
-
-      let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, minZ = 1e9, maxZ = -1e9;
-      currentPreviewMeshes.forEach(m => {
-        m.vertices.forEach(v => {
-          if (v[0] < minX) minX = v[0]; if (v[0] > maxX) maxX = v[0];
-          if (v[1] < minY) minY = v[1]; if (v[1] > maxY) maxY = v[1];
-          if (v[2] < minZ) minZ = v[2]; if (v[2] > maxZ) maxZ = v[2];
-        });
-      });
-      const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, cz = (minZ + maxZ) / 2;
-      const span = Math.max(10, maxX - minX, maxY - minY, maxZ - minZ);
-      const scale = (Math.min(W, H) * 0.72 / span) * orbitZoom;
-
-      const cyaw = Math.cos(orbitYaw), syaw = Math.sin(orbitYaw);
-      const cp = Math.cos(orbitPitch), sp = Math.sin(orbitPitch);
-
-      const drawTris = [];
-      currentPreviewMeshes.forEach(m => {
-        const proj = m.vertices.map(v => {
-          const x0 = v[0] - cx, y0 = v[1] - cy, z0 = v[2] - cz;
-          const x1 = x0 * cyaw - y0 * syaw;
-          const y1 = x0 * syaw + y0 * cyaw;
-          const y2 = y1 * cp - z0 * sp;
-          const z2 = y1 * sp + z0 * cp;
-          return [W / 2 + x1 * scale, H / 2 - z2 * scale, y2];
-        });
-        const col = m.color_rgb || [56, 189, 248];
-        const stride = m.faces.length > 14000 ? Math.ceil(m.faces.length / 10000) : 1;
-        for (let i = 0; i < m.faces.length; i += stride) {
-          const f = m.faces[i];
-          const p0 = proj[f[0]], p1 = proj[f[1]], p2 = proj[f[2]];
-          if (!p0 || !p1 || !p2) continue;
-          const ax = p1[0] - p0[0], ay = p1[1] - p0[1];
-          const bx = p2[0] - p0[0], by = p2[1] - p0[1];
-          const nz = ax * by - ay * bx;
-          if (nz >= 0) continue; // backface cull
-          const len = Math.hypot(nz, ax * (p2[2] - p0[2]), ay * (p2[2] - p0[2])) || 1;
-          const shade = 0.42 + 0.58 * Math.min(1.0, Math.abs(nz) / (Math.abs(ax * by) + Math.abs(ay * bx) + 80));
-          const triCol = (m.face_colors && m.face_colors[i]) ? m.face_colors[i] : col;
-          drawTris.push({
-            z: (p0[2] + p1[2] + p2[2]) / 3,
-            p0, p1, p2,
-            r: Math.min(255, Math.round(triCol[0] * shade)),
-            g: Math.min(255, Math.round(triCol[1] * shade)),
-            b: Math.min(255, Math.round(triCol[2] * shade))
-          });
-        }
-      });
-
-      drawTris.sort((a, b) => a.z - b.z);
-      for (let i = 0; i < drawTris.length; i++) {
-        const t = drawTris[i];
-        ctx.beginPath();
-        ctx.moveTo(t.p0[0], t.p0[1]);
-        ctx.lineTo(t.p1[0], t.p1[1]);
-        ctx.lineTo(t.p2[0], t.p2[1]);
-        ctx.closePath();
-        ctx.fillStyle = `rgb(${t.r},${t.g},${t.b})`;
-        ctx.fill();
-      }
-    }
-
-    let currentDomainMode = 'auto';
-    let civilStacked = false;
-    let lastCivilPrompt = '2-floor 1800 sq ft residential house with 3 bedrooms, living room, dining hall, kitchen, 2 washrooms, balcony';
-
-    function setDomainMode(mode) {
-      currentDomainMode = mode || 'auto';
-      document.querySelectorAll('#domain-switcher-bar .pill-btn').forEach(b => b.classList.remove('active'));
-      const activeEl = document.getElementById('dom-' + currentDomainMode);
-      if (activeEl) activeEl.classList.add('active');
-    }
-
-    function syncCivilToggleButtons() {
-      const topBtn = document.getElementById('btn-civil-stack-toggle');
-      const studioBtn = document.getElementById('btn-studio-civil-toggle');
-      if (topBtn) {
-        topBtn.innerHTML = civilStacked
-          ? '<span>🏢 Civil Mode: Stacked Floors (+Roof)</span>'
-          : '<span>📐 Civil Mode: Separate Floors (Z=0)</span>';
-        topBtn.style.borderColor = civilStacked ? '#10b981' : '#38bdf8';
-      }
-      if (studioBtn) {
-        studioBtn.innerHTML = civilStacked
-          ? '<span>🏢 Stacked (Click for Z=0)</span>'
-          : '<span>📐 Z=0 Separate (Click to Stack)</span>';
-      }
-    }
-
-    function renderDomainTelemetry(data) {
-      const hud = document.getElementById('domain-telemetry-hud');
-      if (!hud) return;
-      const asm = data.assembly || {};
-      const md = asm.master_drivers || {};
-      const aero = data.aero_physics || md.aero_physics || null;
-      const civil = data.civil_plan || (asm.assembly_id === 'civil_floorplan' ? md : null);
-
-      if (aero && typeof aero === 'object') {
-        const items = [];
-        if (aero.naca_code) items.push(`Airfoil: <strong>NACA ${escapeHtml(aero.naca_code)}</strong>`);
-        if (aero.cl !== undefined) items.push(`C<sub>L</sub>: <strong>${aero.cl}</strong>`);
-        if (aero.cd !== undefined) items.push(`C<sub>D</sub>: <strong>${aero.cd}</strong>`);
-        if (aero.lift_to_drag !== undefined) items.push(`L/D: <strong>${aero.lift_to_drag}</strong>`);
-        if (aero.reynolds_number !== undefined) items.push(`Re: <strong>${Number(aero.reynolds_number).toLocaleString()}</strong>`);
-        if (aero.mach_number !== undefined) items.push(`Mach: <strong>${aero.mach_number}</strong>`);
-        if (aero.stall_speed_ms !== undefined) items.push(`V<sub>stall</sub>: <strong>${aero.stall_speed_ms} m/s</strong>`);
-        if (aero.lift_n !== undefined) items.push(`Lift: <strong>${aero.lift_n} N</strong>`);
-        if (aero.drag_n !== undefined) items.push(`Drag: <strong>${aero.drag_n} N</strong>`);
-        if (aero.thrust_n !== undefined) items.push(`Thrust: <strong>${aero.thrust_n} N</strong>`);
-        if (aero.thrust_to_weight_ratio !== undefined) items.push(`TWR: <strong>${aero.thrust_to_weight_ratio}</strong>`);
-        if (aero.stability_margin_calibers !== undefined) items.push(`Static Margin: <strong>${aero.stability_margin_calibers} cal</strong> (${aero.statically_stable ? 'STABLE' : 'MARGINAL'})`);
-        if (aero.recommended_spar_mm !== undefined) items.push(`Spar Sizing: <strong>${aero.recommended_spar_mm} mm</strong>`);
-        if (aero.fea_coupled_force_n !== undefined) items.push(`FEA Load: <strong>${aero.fea_coupled_force_n} N</strong>`);
-        hud.style.display = 'block';
-        hud.innerHTML = `<div style="color:#38bdf8;font-weight:700;margin-bottom:4px;">✈️ AERODYNAMICS &amp; FLIGHT PHYSICS TELEMETRY</div>
-          <div style="display:flex;flex-wrap:wrap;gap:12px;color:#e2e8f0;">${items.join(' • ')}</div>`;
-        return;
-      }
-
-      if (civil && typeof civil === 'object' && (civil.floors || civil.total_built_up_area_sqft)) {
-        const modeTag = civil.stacked
-          ? '<span style="color:#f59e0b;font-weight:700;">STACKED 3D BUILDING (+ROOF)</span>'
-          : '<span style="color:#10b981;font-weight:700;">SEPARATE FLOORS ON Z=0 (SIDE-BY-SIDE)</span>';
-        const roomsTxt = (civil.room_schedule || []).map(r => `${escapeHtml(r.room)} (${r.area_m2}m²)`).slice(0, 12).join(', ');
-        hud.style.display = 'block';
-        hud.innerHTML = `<div style="color:#38bdf8;font-weight:700;margin-bottom:4px;">🏢 CIVIL SPACE PLAN &amp; BIM SCHEDULE — ${modeTag}</div>
-          <div style="color:#e2e8f0;">Floors: <strong>${civil.floors}</strong> | Built-Up: <strong>${civil.total_built_up_area_sqft} sq.ft (${civil.total_built_up_area_m2} m²)</strong> | Footprint: <strong>${civil.width_m}m × ${civil.depth_m}m</strong> | Concrete: <strong>${civil.estimated_concrete_m3} m³</strong> | Steel: <strong>${civil.estimated_steel_tons} t</strong></div>
-          ${roomsTxt ? `<div style="color:#94a3b8;margin-top:4px;">Rooms: ${roomsTxt}</div>` : ''}`;
-        return;
-      }
-
-      hud.style.display = 'none';
-      hud.innerHTML = '';
-    }
-
-    async function applyPromptToCadResult(data, targetPrompt) {
-      const box = document.getElementById('asm-report-box');
-      const chip = document.getElementById('asm-status-chip');
-      const ocp = data.ocp_validation || {};
-      if (data.assembly) {
-        renderPartsDrawer(data.assembly, ocp);
-        document.getElementById('hud-product-title').innerText = data.assembly.title || targetPrompt;
-        document.getElementById('hud-topology-val').innerText = data.assembly.assembly_id || data.domain;
-        document.getElementById('dag-json').innerText = JSON.stringify(data.assembly, null, 2);
-      }
-      if (typeof data.stacked === 'boolean') {
-        civilStacked = data.stacked;
-        syncCivilToggleButtons();
-      }
-      renderDomainTelemetry(data);
-      if (data.success) {
-        currentPreviewMeshes = ocp.preview_mesh || [];
-        window.lastCaeTarget = {
-          assembly_id: data.assembly.assembly_id,
-          title: data.assembly.title,
-          step_path: (ocp.parts && ocp.parts[0] && ocp.parts[0].step_path) || ocp.assembly_step_path,
-          stl_path: ocp.assembly_stl_path,
-          material: (data.assembly.parts && data.assembly.parts[0] && data.assembly.parts[0].material) || 'Aluminum 6061-T6'
-        };
-        render3DMeshCanvas();
-        chip.style.color = '#10b981';
-        chip.innerText = `VALIDATED [${String(data.domain || '').toUpperCase()}] (${(ocp.parts || []).length} parts, 0 clashes, ${ocp.total_mass_g} g)`;
-        const ifcTxt = data.bim && data.bim.ifc_path ? ` | IFC4: <code>${escapeHtml(data.bim.ifc_path)}</code>` : '';
-        box.innerHTML = `✅ <strong>${escapeHtml(data.assembly.title)}</strong> | Mass: ${ocp.total_mass_g}g | STEP: <code>${escapeHtml(ocp.assembly_step_path || 'Preview Only')}</code>${ifcTxt} | Fusion: ${escapeHtml((data.socket_status && data.socket_status.status) || 'SKIPPED')}`;
-        if (data.socket_status) updateSocketUI(data.socket_status);
-      } else {
-        chip.style.color = '#f43f5e';
-        chip.innerText = 'CAD VALIDATION BLOCKED';
-        box.innerText = '🚫 ' + ((ocp.errors || ['Unknown OpenCASCADE error']).join(' | '));
-      }
-    }
-
-    function handlePromptEnter() {
-      const val = ((document.getElementById('prompt-input') || {}).value || '').trim();
-      if (!val) return;
-      if (
-        currentDomainMode !== 'auto' ||
-        /(rover|rocket|motor|screw|hex bolt|fastener|uav|wing|airfoil|naca|propulsor|turbofan|sqft|sq[.]?ft|sqm|bhk|bedroom|washroom|bathroom|kitchen|living room|dining|unstacked|separate floor|apartment|villa)/i.test(val)
-      ) {
-        runPromptToCad();
-      } else {
-        parsePrompt();
-      }
-    }
-
-    async function runPromptToCad() {
-      const input = document.getElementById('prompt-input');
-      const prompt = (input ? input.value : '').trim();
-      if (!prompt) return;
-      if (currentDomainMode === 'civil') lastCivilPrompt = prompt;
-      const btn = document.getElementById('btn-prompt-to-cad');
-      const box = document.getElementById('asm-report-box');
-      const chip = document.getElementById('asm-status-chip');
-      if (btn) {
-        btn.disabled = true;
-        btn.innerHTML = '<span>⏳ Synthesizing 3D CAD...</span>';
-      }
-      chip.style.color = '#f59e0b';
-      chip.innerText = 'Synthesizing Multi-Domain OpenCASCADE Geometry & Streaming to Fusion 360...';
-      box.innerText = `Synthesizing "${prompt}" (${currentDomainMode})...`;
-      try {
-        const res = await fetch('/api/prompt-to-cad', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            prompt,
-            domain: currentDomainMode,
-            stacked: currentDomainMode === 'civil' ? civilStacked : null,
-            export_files: true,
-            include_preview_mesh: true,
-            send_socket: document.getElementById('chk-auto-send').checked
-          })
-        });
-        const data = await res.json();
-        if (data.domain === 'civil') {
-          lastCivilPrompt = prompt;
-          setDomainMode('civil');
-        }
-        await applyPromptToCadResult(data, prompt);
-      } catch (err) {
-        box.innerText = 'Prompt-to-CAD Error: ' + err;
-      } finally {
-        if (btn) {
-          btn.disabled = false;
-          btn.innerHTML = '<span>🚀 Prompt → 3D CAD (OpenCASCADE + Fusion)</span>';
-        }
-      }
-    }
-
-    async function toggleCivilStacked() {
-      civilStacked = !civilStacked;
-      syncCivilToggleButtons();
-      setDomainMode('civil');
-      const curPrompt = (document.getElementById('prompt-input').value || '').trim();
-      const targetPrompt = /(floor|storey|story|bhk|house|apartment|villa|sqft|sq[.]ft|bedroom|washroom)/i.test(curPrompt)
-        ? curPrompt
-        : lastCivilPrompt;
-      lastCivilPrompt = targetPrompt;
-      document.getElementById('prompt-input').value = targetPrompt;
-      const box = document.getElementById('asm-report-box');
-      const chip = document.getElementById('asm-status-chip');
-      chip.style.color = '#f59e0b';
-      chip.innerText = civilStacked ? 'Stacking Floors Vertically...' : 'Laying Out Separate Floors on Z=0...';
-      try {
-        const res = await fetch('/api/civil/build', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            prompt: targetPrompt,
-            stacked: civilStacked,
-            export_ifc: true,
-            export_files: true,
-            include_preview_mesh: true,
-            send_socket: document.getElementById('chk-auto-send').checked
-          })
-        });
-        const data = await res.json();
-        await applyPromptToCadResult(data, targetPrompt);
-      } catch (err) {
-        box.innerText = 'Civil Toggle Error: ' + err;
-      }
-    }
-
-    function selectDomainPreset(promptText, domain, pillKey) {
-      document.querySelectorAll('.demo-pills-bar .pill-btn').forEach(b => b.classList.remove('active'));
-      const activeBtn = document.getElementById('pill-' + pillKey);
-      if (activeBtn) activeBtn.classList.add('active');
-      setDomainMode(domain);
-      if (domain === 'civil') {
-        civilStacked = false;
-        syncCivilToggleButtons();
-        lastCivilPrompt = promptText;
-      }
-      document.getElementById('prompt-input').value = promptText;
-      runPromptToCad();
-    }
-
-    async function loadAssemblyCatalog() {
-      try {
-        const res = await fetch('/api/assembly/catalog?include_extended=true');
-        const data = await res.json();
-        asmCatalog = data.assemblies || [];
-        const depts = ['All', ...(data.departments || [])];
-        const pillBox = document.getElementById('asm-dept-pills');
-        pillBox.innerHTML = depts.map(d =>
-          `<button type="button" class="pill-btn ${d === currentDeptFilter ? 'active' : ''}" onclick="filterDept('${d}')">${d}</button>`
-        ).join('');
-        populateCatalogSelect();
-        document.getElementById('asm-status-chip').innerText = `${asmCatalog.length} Department Assemblies Loaded`;
-      } catch (e) {
-        console.error('Catalog error', e);
-      }
-    }
-
-    function filterDept(dept) {
-      currentDeptFilter = dept;
-      document.querySelectorAll('#asm-dept-pills .pill-btn').forEach(b => {
-        b.classList.toggle('active', b.innerText === dept);
-      });
-      populateCatalogSelect();
-    }
-
-    function populateCatalogSelect() {
-      const sel = document.getElementById('asm-preset-select');
-      const filtered = currentDeptFilter === 'All' ? asmCatalog : asmCatalog.filter(a => a.department === currentDeptFilter);
-      sel.innerHTML = filtered.map(a =>
-        `<option value="${a.assembly_id}">[${a.department}] ${escapeHtml(a.title)} (${a.part_count} parts)</option>`
-      ).join('');
-      onSelectCatalogAssembly(false);
-    }
-
-    function onSelectCatalogAssembly(autoBuild = true) {
-      const id = document.getElementById('asm-preset-select').value;
-      const meta = asmCatalog.find(a => a.assembly_id === id);
-      if (!meta) return;
-      document.getElementById('asm-desc-text').innerText = meta.description || '';
-      currentAsmDrivers = { ...(meta.master_drivers || {}) };
-      currentPartOverrides = {};
-      currentPartVisibility = {};
-      const box = document.getElementById('asm-drivers-box');
-      box.innerHTML = (meta.driver_schema || []).map(f => {
-        const val = currentAsmDrivers[f.key] !== undefined ? currentAsmDrivers[f.key] : f.default;
-        return `<div style="background:#0d131f;border:1px solid #1a2333;border-radius:6px;padding:8px;">
-          <div style="display:flex;justify-content:space-between;font-size:11px;color:#cbd5e1;">
-            <span>${escapeHtml(f.label)}</span>
-            <strong id="drv-val-${f.key}" style="color:var(--accent-cyan);font-family:var(--font-mono);">${val} ${escapeHtml(f.unit)}</strong>
-          </div>
-          <input type="range" min="${f.min}" max="${f.max}" step="${f.step}" value="${val}"
-            oninput="currentAsmDrivers['${f.key}']=parseFloat(this.value);document.getElementById('drv-val-${f.key}').innerText=this.value+' ${escapeHtml(f.unit)}';"
-            onchange="buildCoupledAssembly(true)">
-        </div>`;
-      }).join('');
-      if (autoBuild) buildCoupledAssembly(true);
-    }
-
-    function renderPartsDrawer(asm, ocp) {
-      const drawer = document.getElementById('asm-parts-drawer');
-      const metricMap = {};
-      (ocp.parts || []).forEach(pm => { metricMap[pm.part_id] = pm; });
-      drawer.innerHTML = (asm.parts || []).map(part => {
-        const m = metricMap[part.part_id] || {};
-        const checked = part.visible !== false ? 'checked' : '';
-        const editors = (part.editable_fields || []).map(fld => {
-          const val = (currentPartOverrides[part.part_id] && currentPartOverrides[part.part_id][fld] !== undefined)
-            ? currentPartOverrides[part.part_id][fld]
-            : (part.params[fld] !== undefined ? part.params[fld] : 10);
-          return `<label style="font-size:10px;color:#94a3b8;display:inline-flex;align-items:center;gap:4px;margin-left:8px;">
-            ${fld}: <input type="number" step="1" min="2" max="400" value="${val}" style="width:52px;background:#060910;border:1px solid #27354a;color:#38bdf8;border-radius:4px;padding:1px 4px;font-size:10px;"
-              onchange="setPartOverride('${part.part_id}','${fld}',parseFloat(this.value))">
-          </label>`;
-        }).join('');
-        return `<div style="display:flex;justify-content:space-between;align-items:center;background:#060910;border:1px solid #1e293b;border-radius:6px;padding:5px 8px;font-size:11px;">
-          <div style="display:flex;align-items:center;gap:6px;">
-            <input type="checkbox" ${checked} onchange="togglePartVis('${part.part_id}', this.checked)">
-            <span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:rgb(${(part.color_rgb||[56,189,248]).join(',')});"></span>
-            <strong style="color:#e2e8f0;">${escapeHtml(part.name)}</strong>
-            ${editors}
-          </div>
-          <span style="font-family:var(--font-mono);font-size:10px;color:#6ee7b7;">${m.mass_g !== undefined ? m.mass_g + 'g' : 'HIDDEN'}</span>
-        </div>`;
-      }).join('');
-    }
-
-    function setPartOverride(partId, field, val) {
-      if (!currentPartOverrides[partId]) currentPartOverrides[partId] = {};
-      currentPartOverrides[partId][field] = val;
-      buildCoupledAssembly(true);
-    }
-
-    function togglePartVis(partId, isVis) {
-      currentPartVisibility[partId] = isVis;
-      buildCoupledAssembly(true);
-    }
-
-    function onDriveAngleInput(val) {
-      document.getElementById('asm-angle-val').innerText = val;
-      const asmId = document.getElementById('asm-preset-select').value;
-      if (['planetary_gear_train', 'piston_crank_slider'].includes(asmId)) {
-        buildCoupledAssembly(false);
-      } else {
-        fetch('/api/assembly/drive', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            assembly_id: asmId,
-            drivers: currentAsmDrivers,
-            drive_angle_deg: parseFloat(val) || 0,
-            send_socket: document.getElementById('chk-auto-send').checked
-          })
-        }).catch(() => {});
-      }
-    }
-
-    function toggleAssemblyAnimate() {
-      const btn = document.getElementById('btn-asm-animate');
-      if (asmAnimTimer) {
-        clearInterval(asmAnimTimer);
-        asmAnimTimer = null;
-        btn.innerHTML = '<span>▶ Animate</span>';
-        return;
-      }
-      btn.innerHTML = '<span>⏹ Stop</span>';
-      asmAnimTimer = setInterval(() => {
-        const s = document.getElementById('asm-angle-slide');
-        const next = (parseFloat(s.value || 0) + 15) % 360;
-        s.value = next;
-        onDriveAngleInput(next);
-      }, 450);
-    }
-
-    async function buildCoupledAssembly(exportFiles = true) {
-      const asmId = document.getElementById('asm-preset-select').value;
-      if (!asmId) return;
-      const explodeF = (parseFloat(document.getElementById('asm-explode-slide').value) || 0) / 100.0;
-      const driveAng = parseFloat(document.getElementById('asm-angle-slide').value) || 0;
-      const box = document.getElementById('asm-report-box');
-      const chip = document.getElementById('asm-status-chip');
-      const btn = document.getElementById('btn-asm-build');
-      if (btn) {
-        btn.disabled = true;
-        btn.innerHTML = '<span>⏳ Building...</span>';
-      }
-      chip.style.color = '#f59e0b';
-      chip.innerText = 'Compiling 3D OpenCASCADE + STEP + Streaming to Fusion...';
-      box.innerText = 'Compiling 3D OpenCASCADE B-Rep + bd_warehouse hardware + clash check...';
-      try {
-        const res = await fetch('/api/assembly/build', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            assembly_id: asmId,
-            drivers: currentAsmDrivers,
-            part_overrides: currentPartOverrides,
-            visibility: currentPartVisibility,
-            explode_factor: explodeF,
-            drive_angle_deg: driveAng,
-            export_files: exportFiles,
-            include_preview_mesh: true,
-            send_socket: document.getElementById('chk-auto-send').checked
-          })
-        });
-        const data = await res.json();
-        const ocp = data.ocp_validation || {};
-        renderPartsDrawer(data.assembly, ocp);
-        if (data.success) {
-          currentPreviewMeshes = ocp.preview_mesh || [];
-          window.lastCaeTarget = {
-            assembly_id: data.assembly.assembly_id,
-            title: data.assembly.title,
-            step_path: (ocp.parts && ocp.parts[0] && ocp.parts[0].step_path) || ocp.assembly_step_path,
-            stl_path: ocp.assembly_stl_path,
-            material: (data.assembly.parts && data.assembly.parts[0] && data.assembly.parts[0].material) || 'Aluminum 6061-T6'
-          };
-          render3DMeshCanvas();
-          renderDomainTelemetry(data);
-          chip.style.color = '#10b981';
-          chip.innerText = `VALIDATED (${ocp.parts.length} parts, 0 clashes, ${ocp.total_mass_g} g)`;
-          box.innerHTML = `✅ <strong>${escapeHtml(data.assembly.title)}</strong> | Mass: ${ocp.total_mass_g}g | STEP: <code>${escapeHtml(ocp.assembly_step_path || 'Preview Only')}</code> | Fusion: ${escapeHtml((data.socket_status && data.socket_status.status) || 'SKIPPED')}`;
-          document.getElementById('dag-json').innerText = JSON.stringify(data.assembly, null, 2);
-          if (data.socket_status) updateSocketUI(data.socket_status);
-        } else {
-          chip.style.color = '#f43f5e';
-          chip.innerText = 'OCP VALIDATION BLOCKED';
-          box.innerText = '🚫 ' + (ocp.errors || ['Unknown OCP error']).join(' | ');
-        }
-      } catch (err) {
-        box.innerText = 'Error: ' + err;
-      } finally {
-        if (btn) {
-          btn.disabled = false;
-          btn.innerHTML = '<span>⚙️ Build + STEP</span>';
-        }
-      }
-    }
-
-    async function testBimHouse() {
-      const box = document.getElementById('asm-report-box');
-      const chip = document.getElementById('asm-status-chip');
-      box.innerText = 'Generating IFC4 2-story house & running buildingSMART IDS compliance audit...';
-      try {
-        const res = await fetch('/api/bim/house', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ stories: 2, front_door: true, back_door: true, door_width_mm: 950 })
-        });
-        const data = await res.json();
-        const v = data.validation || {};
-        chip.style.color = data.success ? '#10b981' : '#f43f5e';
-        chip.innerText = data.success ? 'IFC4 + IDS COMPLIANT' : 'IDS AUDIT FAILED';
-        box.innerHTML = `🏠 <strong>IFC4 (${data.bim.stories}-Story, ${data.bim.elements.walls} walls, ${data.bim.elements.doors} doors)</strong> | Schema errors: ${v.schema_error_count} | IDS passed: ${v.ids_passed} | File: <code>${escapeHtml(data.bim.ifc_path)}</code>`;
-      } catch (err) {
-        box.innerText = 'BIM Error: ' + err;
-      }
-    }
-
-    async function checkServices() {
-      try {
-        const o = await fetch('/api/ollama-status');
-        const od = await o.json();
-        const dotO = document.getElementById('dot-ollama');
-        const labO = document.getElementById('label-ollama');
-        if (od.status === 'ONLINE' && (od.vlm_ready || od.text_ready)) {
-          dotO.className = 'status-dot online';
-          labO.innerText = `Ollama (${od.base_url}): VLM=${od.vlm_ready ? 'OK' : 'NO'} / Text=${od.text_ready ? 'OK' : 'NO'}`;
-          document.getElementById('banner-ollama-err').classList.remove('show');
-        } else if (od.status === 'ONLINE') {
-          dotO.className = 'status-dot fallback';
-          labO.innerText = `Ollama (${od.base_url}): Target Models Missing`;
-        } else {
-          dotO.className = 'status-dot offline';
-          labO.innerText = "Ollama Offline (Run 'ollama serve')";
-        }
-      } catch (_) {
-        document.getElementById('dot-ollama').className = 'status-dot offline';
-        document.getElementById('label-ollama').innerText = "Ollama Offline (Run 'ollama serve')";
-      }
-
-      try {
-        const f = await fetch('/api/fusion-ping');
-        const fd = await f.json();
-        const dotF = document.getElementById('dot-fusion');
-        const labF = document.getElementById('label-fusion');
-        if (fd.status === 'CONNECTED') {
-          dotF.className = 'status-dot online';
-          labF.innerText = 'Connected (127.0.0.1:9876)';
-        } else {
-          dotF.className = 'status-dot fallback';
-          labF.innerText = 'Standby (Port 9876)';
-        }
-      } catch (_) {}
-    }
-
-    let macroCatalog = [];
-    let currentMacroDrivers = {};
-
-    async function loadMacroCatalog() {
-      try {
-        const res = await fetch('/api/macro/catalog');
-        const data = await res.json();
-        macroCatalog = data.macros || [];
-        const sel = document.getElementById('macro-select');
-        if (!sel) return;
-        sel.innerHTML = macroCatalog.map(m =>
-          `<option value="${m.macro_id}">[${escapeHtml(m.department)}] ${escapeHtml(m.title)}</option>`
-        ).join('');
-        onSelectMacro(false);
-        document.getElementById('macro-status-chip').innerText = `${macroCatalog.length} Macro Modes Ready`;
-      } catch (e) {
-        console.error('Macro catalog error', e);
-      }
-    }
-
-    function onSelectMacro(autoBuild = true, overrideDrivers = null) {
-      const sel = document.getElementById('macro-select');
-      if (!sel) return;
-      const meta = macroCatalog.find(m => m.macro_id === sel.value);
-      if (!meta) return;
-      currentMacroDrivers = { ...(meta.master_drivers || {}), ...(overrideDrivers || {}) };
-      const box = document.getElementById('macro-drivers-box');
-      box.innerHTML = (meta.driver_schema || []).map(f => {
-        const val = currentMacroDrivers[f.key] !== undefined ? currentMacroDrivers[f.key] : f.default;
-        return `<div style="background:#060910;border:1px solid #1e293b;border-radius:6px;padding:6px 8px;">
-          <div style="display:flex;justify-content:space-between;font-size:11px;color:#cbd5e1;">
-            <span>${escapeHtml(f.label)}</span>
-            <strong id="m-drv-${f.key}" style="color:var(--accent-cyan);font-family:var(--font-mono);">${val} ${escapeHtml(f.unit)}</strong>
-          </div>
-          <input type="range" min="${f.min}" max="${f.max}" step="${f.step}" value="${val}"
-            oninput="currentMacroDrivers['${f.key}']=parseFloat(this.value);document.getElementById('m-drv-${f.key}').innerText=this.value+' ${escapeHtml(f.unit)}';"
-            onchange="buildMacroObject(true)">
-        </div>`;
-      }).join('');
-      if (autoBuild) buildMacroObject(true);
-    }
-
-    function _renderMacroResult(data, prefixLabel) {
-      const ocp = data.ocp_validation || {};
-      const chip = document.getElementById('macro-status-chip');
-      const box = document.getElementById('macro-report-box');
-      if (data.assembly) renderPartsDrawer(data.assembly, ocp);
-      if (data.success) {
-        currentPreviewMeshes = ocp.preview_mesh || [];
-        window.lastCaeTarget = {
-          assembly_id: data.assembly.assembly_id,
-          title: data.assembly.title,
-          step_path: (ocp.parts && ocp.parts[0] && ocp.parts[0].step_path) || ocp.assembly_step_path,
-          stl_path: ocp.assembly_stl_path,
-          material: (data.assembly.parts && data.assembly.parts[0] && data.assembly.parts[0].material) || 'Aluminum 6061-T6'
-        };
-        render3DMeshCanvas();
-        chip.style.color = '#10b981';
-        chip.innerText = `${prefixLabel} (${ocp.parts.length} parts, 0 clashes)`;
-        const bimTxt = data.bim_validation ? ` | IFC4 IDS: ${data.bim_validation.ids_passed}` : '';
-        box.innerHTML = `✅ <strong>${escapeHtml(data.assembly.title)}</strong> | Mass: ${ocp.total_mass_g}g${bimTxt} | STEP: <code>${escapeHtml(ocp.assembly_step_path || 'Preview')}</code>`;
-        document.getElementById('dag-json').innerText = JSON.stringify(data.assembly, null, 2);
-        if (data.socket_status) updateSocketUI(data.socket_status);
-      } else {
-        chip.style.color = '#f43f5e';
-        chip.innerText = 'MACRO VALIDATION BLOCKED';
-        box.innerText = '🚫 ' + (ocp.errors || ['OpenCASCADE validation failed']).join(' | ');
-      }
-    }
-
-    async function buildMacroObject(exportFiles = true) {
-      const mid = document.getElementById('macro-select').value;
-      const chip = document.getElementById('macro-status-chip');
-      chip.style.color = '#38bdf8';
-      chip.innerText = 'Building Macro B-Rep...';
-      const res = await fetch('/api/macro/build', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          macro_id: mid,
-          drivers: currentMacroDrivers,
-          explode_factor: parseFloat(document.getElementById('asm-explode-slide').value || 0) / 100.0,
-          drive_angle_deg: parseFloat(document.getElementById('asm-angle-slide').value || 0),
-          export_files: exportFiles,
-          include_preview_mesh: true,
-          send_socket: document.getElementById('chk-auto-send').checked
-        })
-      });
-      _renderMacroResult(await res.json(), 'MACRO VALIDATED');
-    }
-
-    async function submitMacroChat() {
-      const prompt = document.getElementById('macro-chat-input').value.trim();
-      if (!prompt) return;
-      const chip = document.getElementById('macro-status-chip');
-      chip.style.color = '#f59e0b';
-      chip.innerText = 'Morphing via Ollama + Guardrails...';
-      const mid = document.getElementById('macro-select').value;
-      const res = await fetch('/api/macro/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt,
-          current_macro_id: mid,
-          current_drivers: currentMacroDrivers,
-          use_llm: true,
-          export_files: true,
-          include_preview_mesh: true,
-          send_socket: document.getElementById('chk-auto-send').checked
-        })
-      });
-      const data = await res.json();
-      if (data.parser && data.parser.macro_id && data.assembly) {
-        document.getElementById('macro-select').value = data.parser.macro_id;
-        onSelectMacro(false, data.assembly.master_drivers || {});
-      }
-      _renderMacroResult(data, 'MORPHED');
-    }
-
-    async function submitArbitraryComposer() {
-      const prompt = document.getElementById('arbitrary-prompt-input').value.trim();
-      if (!prompt) return;
-      const chip = document.getElementById('macro-status-chip');
-      chip.style.color = '#f59e0b';
-      chip.innerText = 'Composing Primitives in OCP...';
-      const res = await fetch('/api/macro/arbitrary', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt,
-          use_llm: true,
-          export_files: true,
-          include_preview_mesh: true,
-          send_socket: document.getElementById('chk-auto-send').checked
-        })
-      });
-      _renderMacroResult(await res.json(), 'COMPOSED');
-    }
-
-    async function checkStudioStatus() {
-      try {
-        const res = await fetch('/api/studio/status');
-        const st = await res.json();
-        const chip = document.getElementById('cae-status-chip');
-        if (!chip) return;
-        const ccx = (st.calculix && st.calculix.available) ? 'CalculiX: ONLINE' : 'Solver: Gmsh+SciPy Tet4 (ccx offline)';
-        const bl = (st.blender && st.blender.blender_mcp_online) ? 'BlenderMCP: ONLINE' : 'Studio: 360 GIF + Cycles Script';
-        chip.innerText = `${ccx} | ${bl}`;
-      } catch (_) {}
-    }
-
-    function _activeCaeRequestBase() {
-      const t = window.lastCaeTarget || {};
-      const selAsm = document.getElementById('asm-preset-select') ? document.getElementById('asm-preset-select').value : 'flanged_shaft_coupling';
-      return {
-        step_path: t.step_path || null,
-        assembly_id: t.assembly_id || selAsm || 'flanged_shaft_coupling',
-        title: t.title || 'SynthaCAD CAE Part',
-        material: t.material || 'Aluminum 6061-T6',
-        stl_path: t.stl_path || null
-      };
-    }
-
-    async function runCaeAnalysis(mode = 'structural') {
-      const box = document.getElementById('cae-report-box');
-      const chip = document.getElementById('cae-status-chip');
-      const base = _activeCaeRequestBase();
-      const loadCase = document.getElementById('cae-load-case').value;
-      const val = parseFloat(document.getElementById('cae-load-val').value || 800);
-      chip.style.color = '#f59e0b';
-      chip.innerText = `Meshing .STEP in Gmsh & solving 3D Tet4 ${mode} FEA...`;
-      try {
-        const res = await fetch('/api/fea/analyze', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            step_path: base.step_path,
-            assembly_id: base.assembly_id,
-            material: base.material,
-            mode,
-            load_case: loadCase,
-            force_n: val,
-            heat_watts: Math.max(5, Math.min(350, val)),
-            send_socket: document.getElementById('chk-auto-send').checked
-          })
-        });
-        const data = await res.json();
-        const f = data.fea || {};
-        if (f.preview_heatmap_mesh) {
-          currentPreviewMeshes = [f.preview_heatmap_mesh];
-          window.lastCaeTarget = { ...base, heatmap: f.preview_heatmap_mesh };
-          render3DMeshCanvas();
-        }
-        if (mode === 'thermal') {
-          chip.style.color = '#38bdf8';
-          chip.innerText = `THERMAL SOLVED (${f.tet_count} C3D4 tets, max ${f.max_temp_c}°C)`;
-          box.innerHTML = `🌡️ <strong>${escapeHtml(f.material)} Thermal Conduction</strong> | Tmax: <strong>${f.max_temp_c}°C</strong> | Tmin: ${f.min_temp_c}°C | Elements: ${f.tet_count} C3D4 | Time: ${f.solve_time_ms}ms`;
-        } else {
-          chip.style.color = f.fos_passed ? '#10b981' : '#f43f5e';
-          chip.innerText = `FEA: FOS ${f.safety_factor_fos} | σmax ${f.max_von_mises_mpa} MPa`;
-          box.innerHTML = `🔥 <strong>3D Tet4 Stress FEA</strong> | Max VM: <strong>${f.max_von_mises_mpa} MPa</strong> | Max Disp: ${f.max_displacement_mm} mm | FOS: <strong>${f.safety_factor_fos}</strong> (${f.fos_passed ? 'PASS >= 1.5' : 'LOW FOS'}) | INP: <code>${escapeHtml(f.calculix_inp_path || '')}</code>`;
-        }
-      } catch (err) {
-        box.innerText = 'FEA Error: ' + err;
-      }
-    }
-
-    async function runSimpLightweight() {
-      const box = document.getElementById('cae-report-box');
-      const chip = document.getElementById('cae-status-chip');
-      const base = _activeCaeRequestBase();
-      const loadCase = document.getElementById('cae-load-case').value;
-      const val = parseFloat(document.getElementById('cae-load-val').value || 800);
-      const cutPct = parseFloat(document.getElementById('cae-target-cut').value || 28);
-      chip.style.color = '#f59e0b';
-      chip.innerText = 'Running SIMP compliance ranking & OpenCASCADE pocket carving...';
-      try {
-        const res = await fetch('/api/fea/lightweight', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            step_path: base.step_path,
-            assembly_id: base.assembly_id,
-            material: base.material,
-            load_case: loadCase,
-            force_n: val,
-            target_reduction_pct: cutPct,
-            send_socket: document.getElementById('chk-auto-send').checked
-          })
-        });
-        const data = await res.json();
-        const lw = data.lightweight || {};
-        if (lw.preview_mesh) {
-          currentPreviewMeshes = lw.preview_heatmap_mesh ? [lw.preview_heatmap_mesh] : lw.preview_mesh;
-          window.lastCaeTarget = {
-            ...base,
-            step_path: lw.lightweight_step_path,
-            stl_path: lw.lightweight_stl_path
-          };
-          render3DMeshCanvas();
-        }
-        chip.style.color = lw.fos_passed ? '#10b981' : '#f43f5e';
-        chip.innerText = `SIMP: -${lw.mass_reduction_pct}% Mass | Post FOS ${lw.post_fos}`;
-        box.innerHTML = `🪶 <strong>SIMP Lightweighting (${lw.pockets_carved} pockets)</strong> | Mass: ${lw.original_mass_g}g → <strong>${lw.lightweight_mass_g}g (-${lw.mass_reduction_pct}%)</strong> | Post FOS: <strong>${lw.post_fos}</strong> | STEP: <code>${escapeHtml(lw.lightweight_step_path || '')}</code>`;
-      } catch (err) {
-        box.innerText = 'SIMP Error: ' + err;
-      }
-    }
-
-    async function runStudioTurntable() {
-      const box = document.getElementById('cae-report-box');
-      const chip = document.getElementById('cae-status-chip');
-      const base = _activeCaeRequestBase();
-      chip.style.color = '#f59e0b';
-      chip.innerText = 'Rendering 360° Studio GIF + Blender Cycles Script...';
-      try {
-        const res = await fetch('/api/studio/turntable', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            assembly_id: base.assembly_id,
-            title: base.title,
-            material: base.material,
-            meshes: currentPreviewMeshes || [],
-            stl_path: base.stl_path,
-            frames: 20
-          })
-        });
-        const st = await res.json();
-        if (st.turntable_gif_data_uri) {
-          const img = document.getElementById('studio-gif-preview');
-          const empty = document.getElementById('studio-gif-empty');
-          img.src = st.turntable_gif_data_uri;
-          img.style.display = 'block';
-          if (empty) empty.style.display = 'none';
-        }
-        const blStat = (st.blender_status && st.blender_status.status) || 'Script Ready';
-        chip.style.color = '#10b981';
-        chip.innerText = `STUDIO READY (${st.frames_rendered} frames)`;
-        box.innerHTML = `🎬 <strong>360° Turntable Rendered</strong> | Blender: ${escapeHtml(blStat)} | GIF: <code>${escapeHtml(st.turntable_gif_path || '')}</code> | Script: <code>${escapeHtml(st.blender_cycles_script || 'N/A')}</code>`;
-      } catch (err) {
-        box.innerText = 'Studio Error: ' + err;
-      }
-    }
-
-    async function runCamBundle() {
-      const box = document.getElementById('cae-report-box');
-      const chip = document.getElementById('cae-status-chip');
-      const base = _activeCaeRequestBase();
-      chip.style.color = '#f59e0b';
-      chip.innerText = 'Generating RS-274 CNC .NC, FDM .GCODE, .3MF & Orthographic Blueprint .PDF...';
-      try {
-        const res = await fetch('/api/cam/bundle', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            assembly_id: base.assembly_id,
-            title: base.title,
-            step_path: base.step_path,
-            stl_path: base.stl_path,
-            material: base.material,
-            meshes: currentPreviewMeshes || [],
-            send_socket: document.getElementById('chk-auto-send').checked
-          })
-        });
-        const b = await res.json();
-        const cnc = (b.cam && b.cam.cnc_metrics) || {};
-        const fdm = (b.cam && b.cam.fdm_metrics) || {};
-        chip.style.color = '#10b981';
-        chip.innerText = `CAM PACK READY (${(b.included_files || []).length} files)`;
-        box.innerHTML = `📦 <strong>Certified Pack Exported</strong> | CNC: ${cnc.estimated_time_min}m (₹${cnc.estimated_cost_inr}) | Print: ${fdm.estimated_time_min}m (${fdm.filament_grams}g, ₹${fdm.estimated_cost_inr}) | ZIP: <code>${escapeHtml(b.bundle_zip_path || '')}</code>`;
-      } catch (err) {
-        box.innerText = 'CAM Error: ' + err;
-      }
-    }
-
-    async function runAutoLoopPrompt() {
-      const box = document.getElementById('cae-report-box');
-      const chip = document.getElementById('cae-status-chip');
-      const promptTxt = (document.getElementById('prompt-input') && document.getElementById('prompt-input').value.trim()) || 'flanged shaft coupling with 6 bolts';
-      chip.style.color = '#f59e0b';
-      chip.innerText = 'Executing Closed-Loop Prompt -> CAD -> FEA -> CAM...';
-      try {
-        const res = await fetch('/api/pipeline/autoloop', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt: promptTxt, run_fea: true, auto_lightweight: true, run_cam: true, run_vlm: false })
-        });
-        const d = await res.json();
-        if (d.ocp_validation && d.ocp_validation.preview_mesh) {
-          currentPreviewMeshes = (d.fea && d.fea.preview_heatmap_mesh) ? [d.fea.preview_heatmap_mesh] : d.ocp_validation.preview_mesh;
-          render3DMeshCanvas();
-        }
-        chip.style.color = d.success ? '#10b981' : '#f43f5e';
-        chip.innerText = d.success ? `CLOSED-LOOP PASS (${(d.iteration_log || []).length} steps)` : 'CLOSED-LOOP FAILED';
-        box.innerHTML = `🔁 <strong>Closed-Loop Pipeline</strong> | Route: ${escapeHtml((d.intent && d.intent.route) || '')} | Stages: ${(d.iteration_log || []).map(x => x.stage).join(' → ')} | Bundle: <code>${escapeHtml((d.bundle && d.bundle.bundle_zip_path) || '')}</code>`;
-      } catch (err) {
-        box.innerText = 'AutoLoop Error: ' + err;
-      }
-    }
-
-    async function runBenchmarkSuite() {
-      const box = document.getElementById('cae-report-box');
-      const chip = document.getElementById('cae-status-chip');
-      chip.style.color = '#f59e0b';
-      chip.innerText = 'Running 214-Case OpenCASCADE Benchmark & LoRA SFT Corpus...';
-      try {
-        const res = await fetch('/api/benchmark/run', { method: 'POST' });
-        const d = await res.json();
-        const m = d.empirical_metrics || {};
-        await fetch('/api/deliverables/month6');
-        chip.style.color = '#10b981';
-        chip.innerText = `BENCHMARK: ${m.topological_validity_rate_tvr_pct}% TVR (${d.total_cases_executed} cases)`;
-        box.innerHTML = `📊 <strong>Month 5–6 Complete</strong> | TVR: <strong>${m.topological_validity_rate_tvr_pct}%</strong> | 0-Clash: ${m.zero_clash_rate_pct}% | Crash-Shield: ${m.crash_shield_interception_rate_pct}% | Chamfer: ${m.mean_symmetric_chamfer_error_mm}mm | JSONL: ${(d.lora_sft_corpus && d.lora_sft_corpus.sample_count) || 0} samples`;
-      } catch (err) {
-        box.innerText = 'Benchmark Error: ' + err;
-      }
-    }
-
-    async function runFusionAction(action, params = {}) {
-      const box = document.getElementById('cae-report-box');
-      const chip = document.getElementById('cae-status-chip');
-      chip.style.color = '#38bdf8';
-      chip.innerText = `Fusion Viewport: ${action}...`;
-      try {
-        const res = await fetch('/api/fusion/action', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action, params })
-        });
-        const d = await res.json();
-        const sock = d.socket_status || {};
-        if (sock.success) {
-          updateSocketUI(sock);
-          chip.style.color = '#10b981';
-          chip.innerText = `FUSION: ${(sock.fusion_reply && sock.fusion_reply.status) || action.toUpperCase()}`;
-          box.innerHTML = `🎭 <strong>Fusion Viewport Action</strong>: ${escapeHtml(action)} → ${escapeHtml(JSON.stringify(sock.fusion_reply || {}))}`;
-        } else {
-          chip.style.color = '#f59e0b';
-          chip.innerText = `FUSION STANDBY (${sock.status || 'OFFLINE'})`;
-          box.innerText = `Fusion 360 (127.0.0.1:9876) is standby/offline — open Fusion 360 and run FusionAIAssistant add-in.`;
-        }
-      } catch (err) {
-        box.innerText = 'Fusion Action Error: ' + err;
-      }
-    }
-
-    window.addEventListener('DOMContentLoaded', () => {
-      if (new URLSearchParams(window.location.search).get('ui') === 'fusion') {
-        document.body.classList.add('fusion-sidebar');
-      }
-      init3DCanvasOrbit();
-      syncCivilToggleButtons();
-      loadAssemblyCatalog();
-      loadMacroCatalog();
-      checkServices();
-      checkStudioStatus();
-      setInterval(checkServices, 8000);
-      parsePrompt();
-      window.addEventListener('resize', () => renderCADPreview(getParams()));
-    });
-  </script>
-</body>
-</html>
-"""
-    return HTMLResponse(content=html_content, status_code=200)
+    index_path = WEB_DIR / "index.html"
+    if not index_path.is_file():
+        return HTMLResponse("<h1>SynthaCAD web UI missing: web/index.html</h1>", status_code=500)
+    return HTMLResponse(content=index_path.read_text(encoding="utf-8"), status_code=200)
 
 
 # ---------------------------------------------------------

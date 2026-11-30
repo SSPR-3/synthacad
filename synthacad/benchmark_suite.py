@@ -228,7 +228,9 @@ def run_200_part_benchmark(
         if c["measure_chamfer"] and rep["valid"]:
             # Prompt round-trip intent classification & symmetric Chamfer reconstruction check
             intent = classify_design_intent(c["prompt"])
-            if intent["route"] == "catalog":
+            if c["family"] == "arbitrary_composer":
+                rebuilt = compile_primitives_to_assembly(c["prompt"], _deterministic_arbitrary_template(c["prompt"]))
+            elif intent["route"] == "catalog":
                 rebuilt = resolve_coupled_assembly(intent["target_id"], drivers=intent["drivers"])
             elif intent["route"] == "macro":
                 rebuilt = resolve_macro_object(intent["target_id"], drivers=intent["drivers"])

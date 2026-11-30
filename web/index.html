@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SynthaCAD · Plain-English 3D Design Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- TOP HEADER -->
+  <header class="topbar">
+    <div class="brand" onclick="navigate('home')">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M12 2L3 7v10l9 5 9-5V7l-9-5z"/>
+          <path d="M12 22V12M21 7l-9 5-9-5"/>
+        </svg>
+      </div>
+      <span class="brand-name">SynthaCAD</span>
+      <span class="brand-sub">· 3D Design Studio</span>
+      <span class="brand-compat">v4.5 // FUSION 360 NATIVE AI ASSISTANT</span>
+    </div>
+
+    <div class="topbar-right">
+      <div class="status-chip" title="Local AI model that helps understand ideas and repair mistakes">
+        <span class="dot off" id="dot-ollama"></span>
+        <span id="label-ollama">AI Helper: Checking...</span>
+      </div>
+      <div class="status-chip" title="Connection to Autodesk Fusion 360 on this computer">
+        <span class="dot off" id="dot-fusion"></span>
+        <span id="label-fusion">Fusion 360: Checking...</span>
+      </div>
+      <button type="button" class="btn btn-primary btn-sm" id="btn-top-open-fusion" onclick="openFusionFromUI()">
+        Open Fusion 360
+      </button>
+    </div>
+  </header>
+
+  <!-- DESKTOP MULTI-PAGE SHELL -->
+  <div class="app-body">
+    <nav class="sidenav" aria-label="Main Navigation">
+      <div>
+        <div class="nav-group-title">Start</div>
+        <button class="nav-item active" data-page="home" onclick="navigate('home')"><span class="nav-icon">🏠</span><span>Home</span></button>
+        <button class="nav-item" data-page="create" onclick="navigate('create')"><span class="nav-icon">✨</span><span>Create by Typing</span></button>
+      </div>
+      <div>
+        <div class="nav-group-title">Build &amp; View</div>
+        <button class="nav-item" data-page="kits" onclick="navigate('kits')"><span class="nav-icon">🧩</span><span>Ready-Made Kits</span></button>
+        <button class="nav-item" data-page="buildings" onclick="navigate('buildings')"><span class="nav-icon">🏢</span><span>Houses &amp; Rooms</span></button>
+        <button class="nav-item" data-page="modify" onclick="navigate('modify')"><span class="nav-icon">✏️</span><span>Modify &amp; Custom</span></button>
+      </div>
+      <div>
+        <div class="nav-group-title">Test &amp; Export</div>
+        <button class="nav-item" data-page="test" onclick="navigate('test')"><span class="nav-icon">🔥</span><span>Strength &amp; Heat</span></button>
+        <button class="nav-item" data-page="export" onclick="navigate('export')"><span class="nav-icon">📦</span><span>Downloads &amp; Cutting</span></button>
+        <button class="nav-item" data-page="fusion" onclick="navigate('fusion')"><span class="nav-icon">🔗</span><span>Fusion 360 Link</span></button>
+      </div>
+    </nav>
+
+    <main class="main-canvas">
+      <!-- AUTO-SYNC BANNER WHEN A MODEL WAS BUILT BEFORE FUSION OPENED -->
+      <div class="sync-banner" id="pending-sync-banner">
+        <div>
+          <strong>Fusion 360 is now connected!</strong>
+          <span id="pending-sync-text" style="color: var(--muted); font-size: 12.5px; margin-left: 6px;">Ready to send your latest 3D design.</span>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button type="button" class="btn btn-primary btn-sm" onclick="syncLatestToFusion()">Send Current Model to Fusion</button>
+          <button type="button" class="btn btn-sm" onclick="dismissSyncBanner()">Later</button>
+        </div>
+      </div>
+
+      <!-- PAGE 1: HOME (MEMGRAPH OVERVIEW STYLE) -->
+      <section class="page active" id="page-home">
+        <div class="hero-card">
+          <span class="pill active" style="display:inline-block;">Plain-English 3D Design</span>
+          <h2>Turn simple words into ready-to-use 3D models in Fusion 360</h2>
+          <p class="lead">
+            Describe a machine part, a multi-floor house plan, or an aircraft wing in everyday words. SynthaCAD checks that all pieces fit without colliding, shows a live 3D preview, and builds it directly inside Fusion 360.
+          </p>
+          <div style="display:flex; flex-wrap:wrap; gap:10px; margin-top:16px;">
+            <button type="button" class="btn btn-primary" onclick="navigate('create')">Start Creating by Typing</button>
+            <button type="button" class="btn" onclick="navigate('kits')">Browse 18 Ready-Made Kits</button>
+            <button type="button" class="btn btn-good" onclick="navigate('fusion')">Connect Fusion 360</button>
+          </div>
+          <div class="pipeline-strip">
+            <div class="step-box"><span>Step 1</span><strong>Type or Pick</strong><span>Describe your part, building, or kit in plain words.</span></div>
+            <div class="step-box"><span>Step 2</span><strong>Safety Check</strong><span>Catches overlapping parts or impossible sizes automatically.</span></div>
+            <div class="step-box"><span>Step 3</span><strong>View in 3D</strong><span>Rotate and inspect every piece right on screen.</span></div>
+            <div class="step-box"><span>Step 4</span><strong>Send to Fusion</strong><span>Builds real editable parts inside Fusion 360.</span></div>
+            <div class="step-box"><span>Step 5</span><strong>Test &amp; Export</strong><span>Check strength or heat and download print/cutting files.</span></div>
+          </div>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="panel"><div class="panel-title">Ready-Made Kits</div><div style="font-size:24px;font-weight:700;" id="home-kpi-kits">18</div><div style="font-size:12px;color:var(--muted);">Machines, houses, &amp; flight</div></div>
+          <div class="panel"><div class="panel-title">Categories</div><div style="font-size:24px;font-weight:700;">6+</div><div style="font-size:12px;color:var(--muted);">Auto, Civil, Aero, Medical, Tech</div></div>
+          <div class="panel"><div class="panel-title">Latest Model</div><div style="font-size:16px;font-weight:600;margin-top:4px;" id="home-kpi-model">None yet</div><div style="font-size:12px;color:var(--muted);">Synced with Fusion widget</div></div>
+          <div class="panel"><div class="panel-title">Fusion Status</div><div style="font-size:16px;font-weight:600;margin-top:4px;" id="home-kpi-fusion">Checking...</div><div style="font-size:12px;color:var(--muted);" id="home-kpi-fusion-sub">Use top button to open</div></div>
+        </div>
+
+        <h3 style="font-size:14px;color:var(--muted);margin-bottom:10px;text-transform:uppercase;letter-spacing:0.06em;">Choose a Workspace</h3>
+        <div class="grid-cards">
+          <button class="nav-card" onclick="navigate('create')"><h3>✨ Create by Typing</h3><p>Type anything — rover, motor, screw, 2-floor house, drone — and see it in 3D.</p></button>
+          <button class="nav-card" onclick="navigate('kits')"><h3>🧩 Ready-Made Kits</h3><p>Customize sizes with simple sliders, hide pieces, spread parts apart, and animate.</p></button>
+          <button class="nav-card" onclick="navigate('buildings')"><h3>🏢 Houses &amp; Rooms</h3><p>See floors side-by-side so rooms stay clear, or flip to a 3D stacked house.</p></button>
+          <button class="nav-card" onclick="navigate('modify')"><h3>✏️ Modify &amp; Custom</h3><p>Ask for changes like "add a back door and balcony" or build a desk lamp.</p></button>
+          <button class="nav-card" onclick="navigate('test')"><h3>🔥 Strength &amp; Heat</h3><p>See stress hotspots, test heat flow, remove extra weight safely, or spin 360°.</p></button>
+          <button class="nav-card" onclick="navigate('export')"><h3>📦 Downloads &amp; Cutting</h3><p>Download printable 2D drawings, 3D printer files, cutting paths, and quality checks.</p></button>
+        </div>
+      </section>
+
+      <!-- PAGE 2: CREATE BY TYPING -->
+      <section class="page" id="page-create">
+        <div class="page-head">
+          <div>
+            <h1>Create by Typing</h1>
+            <p>Describe what you want in plain words. We verify everything fits before sending it to Fusion 360.</p>
+          </div>
+          <button type="button" class="btn btn-sm" id="btn-sketch-toggle" onclick="document.getElementById('sketch-file-input').click()">🖼️ Attach Reference Sketch</button>
+          <input type="file" id="sketch-file-input" accept="image/*" style="display:none;" onchange="handleSketchUpload(event)" />
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-title">1. Pick a Category (Optional)</div>
+            <div class="pill-row" id="create-domain-pills" style="margin-bottom:12px;">
+              <button type="button" class="pill active" onclick="setDomain('auto', this)">Smart Auto-Pick</button>
+              <button type="button" class="pill" onclick="setDomain('mechanical', this)">Machines &amp; Parts</button>
+              <button type="button" class="pill" onclick="setDomain('civil', this)">Houses &amp; Buildings</button>
+              <button type="button" class="pill" onclick="setDomain('aeronautical', this)">Aircraft &amp; Rockets</button>
+            </div>
+
+            <div class="panel-title">2. Describe Your Design</div>
+            <textarea id="prompt-input" class="input" rows="3" placeholder="Example: 6-wheel Mars rover with camera mast, or 2-floor 1800 sq ft house with 3 bedrooms and balcony"></textarea>
+
+            <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:12px;">
+              <button type="button" class="btn btn-primary" id="btn-build-prompt" onclick="runPromptBuild()">🚀 Create 3D Model</button>
+              <button type="button" class="btn" id="btn-self-heal" onclick="runSafeAutoFix()">🛡️ Safety Check &amp; Auto-Fix</button>
+              <button type="button" class="btn btn-sm" id="btn-create-civil-flip" style="display:none;" onclick="flipCivilLayout()">🏢 Switch Flat / Stacked</button>
+            </div>
+
+            <div class="panel-title" style="margin-top:16px;">Quick Demo Examples (One Click)</div>
+            <div class="pill-row">
+              <button type="button" class="pill" onclick="quickPrompt('6-wheel Mars planetary rover with camera mast', 'mechanical')">🛸 Mars Rover</button>
+              <button type="button" class="pill" onclick="quickPrompt('TEFC 3-phase electric induction motor with cooling fins', 'mechanical')">⚡ Electric Motor</button>
+              <button type="button" class="pill" onclick="quickPrompt('M12 x 60mm ISO hex bolt screw and matching hex nut', 'mechanical')">🔩 Bolt &amp; Nut</button>
+              <button type="button" class="pill" onclick="quickPrompt('2-floor 1800 sq ft house with 3 bedrooms, kitchen, dining hall, 2 bathrooms, balcony', 'civil')">🏢 2-Floor House</button>
+              <button type="button" class="pill" onclick="quickPrompt('Fixed-wing UAV aircraft NACA 2412 at 28 m/s', 'aeronautical')">✈️ Aircraft (UAV)</button>
+              <button type="button" class="pill" onclick="quickPrompt('Swept NACA 4412 aircraft wing 1600mm span', 'aeronautical')">🌬️ Airplane Wing</button>
+              <button type="button" class="pill" onclick="quickPrompt('Ducted turbofan jet engine propulsor', 'aeronautical')">🌀 Jet Fan</button>
+              <button type="button" class="pill" onclick="quickPrompt('Aerodynamic space rocket with 4 stabilizer fins', 'aeronautical')">🚀 Space Rocket</button>
+              <button type="button" class="pill" onclick="quickPrompt('Create a flange with 85mm center bore inside 80mm flange od and 6 bolts', 'mechanical', true)">⚠️ Impossible Part (Auto-Repair Demo)</button>
+            </div>
+
+            <div class="alert" id="create-status-box">Pick an example above or type your own idea, then click Create 3D Model.</div>
+            <div class="panel-subtle" id="create-telemetry-box" style="margin-top:10px; display:none; font-size:12.5px;"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">Live 3D Preview</div>
+            <div class="viewer-box">
+              <div class="viewer-hint">
+                <span>Drag to rotate • Scroll to zoom</span>
+                <button type="button" class="btn btn-sm" onclick="resetCameraView()">Reset View</button>
+              </div>
+              <canvas class="preview-canvas" id="canvas-create" width="540" height="340"></canvas>
+            </div>
+
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-top:14px;">
+              <div class="panel-title" style="margin:0;">Parts &amp; Measurements</div>
+              <span style="font-size:12px; color:var(--good);" id="create-safety-pill"></span>
+            </div>
+            <div style="max-height:200px; overflow-y:auto; margin-top:8px;">
+              <table class="clean-table">
+                <thead><tr><th>Part Name</th><th>Count</th><th>Details</th></tr></thead>
+                <tbody id="create-parts-table"><tr><td colspan="3" style="color:var(--muted);">No model created yet.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 3: READY-MADE KITS -->
+      <section class="page" id="page-kits">
+        <div class="page-head">
+          <div>
+            <h1>Ready-Made 3D Kits</h1>
+            <p>Choose a tested design kit, adjust dimensions with sliders, move parts apart, or animate gears live.</p>
+          </div>
+          <span style="font-size:12.5px; color:var(--good);" id="kit-status-chip">Loading kits...</span>
+        </div>
+
+        <div class="panel" style="margin-bottom:14px;">
+          <div class="pill-row" id="kit-dept-pills" style="margin-bottom:12px;"></div>
+          <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+            <select id="kit-select" class="input" style="flex:1; min-width:260px;" onchange="onSelectKit(false)"></select>
+            <button type="button" class="btn btn-primary" id="btn-kit-build" onclick="buildSelectedKit(true)">⚙️ Build &amp; Send to Fusion</button>
+            <button type="button" class="btn" id="btn-kit-animate" onclick="toggleKitAnimate()">▶ Animate Moving Parts</button>
+          </div>
+          <p id="kit-desc" style="font-size:12.5px; color:var(--muted); margin-top:8px;"></p>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-title">Adjust Dimensions</div>
+            <div id="kit-sliders" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:10px; margin-bottom:12px;"></div>
+
+            <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:12px;">
+              <div class="slider-card">
+                <div class="slider-top"><span>Spread Parts Apart</span><strong id="kit-explode-val">0%</strong></div>
+                <input type="range" id="kit-explode-range" min="0" max="100" step="5" value="0" oninput="document.getElementById('kit-explode-val').innerText=this.value+'%'" onchange="buildSelectedKit(true)" />
+              </div>
+              <div class="slider-card">
+                <div class="slider-top"><span>Move Parts Angle</span><strong id="kit-angle-val">0°</strong></div>
+                <input type="range" id="kit-angle-range" min="0" max="360" step="15" value="0" oninput="onKitAngleMove(this.value)" />
+              </div>
+            </div>
+
+            <div class="panel-title">Pieces Included (Show / Hide or Resize)</div>
+            <div id="kit-parts-list" style="display:flex; flex-direction:column; gap:6px; max-height:210px; overflow-y:auto;"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">Interactive 3D Preview</div>
+            <div class="viewer-box">
+              <div class="viewer-hint">
+                <span>Drag to turn • Scroll to zoom</span>
+                <button type="button" class="btn btn-sm" onclick="resetCameraView()">Reset View</button>
+              </div>
+              <canvas class="preview-canvas" id="canvas-kits" width="540" height="340"></canvas>
+            </div>
+            <div class="alert" id="kit-report-box">Select any kit and click Build &amp; Send to Fusion.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 4: HOUSES & ROOMS -->
+      <section class="page" id="page-buildings">
+        <div class="page-head">
+          <div>
+            <h1>Houses &amp; Room Planner</h1>
+            <p>View every floor plan clearly side-by-side on flat ground, or stack floors into a complete 3D building with a roof.</p>
+          </div>
+          <div style="display:flex; gap:8px;">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-bldg-mode" onclick="toggleBuildingStacked()">Layout: Side-by-Side Floorplans (Flat)</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-title">House Details</div>
+            <div style="display:grid; grid-template-columns:repeat(2, 1fr); gap:10px;">
+              <div><label style="font-size:12px;color:var(--muted);">Total Size (sq. ft.)</label><input type="number" id="bldg-sqft" class="input" value="1800" min="400" max="10000" step="100" /></div>
+              <div><label style="font-size:12px;color:var(--muted);">Number of Floors</label><input type="number" id="bldg-floors" class="input" value="2" min="1" max="6" /></div>
+              <div><label style="font-size:12px;color:var(--muted);">Bedrooms</label><input type="number" id="bldg-beds" class="input" value="3" min="1" max="8" /></div>
+              <div><label style="font-size:12px;color:var(--muted);">Bathrooms</label><input type="number" id="bldg-baths" class="input" value="2" min="1" max="6" /></div>
+            </div>
+            <label style="display:flex; align-items:center; gap:8px; margin-top:12px; font-size:13px; cursor:pointer;">
+              <input type="checkbox" id="bldg-balcony" checked /> Include upper-floor balcony
+            </label>
+            <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:14px;">
+              <button type="button" class="btn btn-primary" onclick="buildCivilHouse(false)">📐 Show Side-by-Side (Flat)</button>
+              <button type="button" class="btn btn-good" onclick="buildCivilHouse(true)">🏠 Stack into 3D House (+Roof)</button>
+              <button type="button" class="btn" id="btn-bldg-ifc" style="display:none;" onclick="downloadLastBuilding()">⬇️ Download Building File (.IFC)</button>
+            </div>
+            <div class="alert" id="bldg-status">Choose room counts and click either view mode above.</div>
+
+            <div class="panel-title" style="margin-top:14px;">Room Schedule &amp; Material Estimate</div>
+            <div id="bldg-estimate" style="font-size:12.5px; color:var(--muted); margin-bottom:8px;">Build a house plan to calculate concrete &amp; steel.</div>
+            <div style="max-height:190px; overflow-y:auto;">
+              <table class="clean-table">
+                <thead><tr><th>Floor</th><th>Room</th><th>Size</th></tr></thead>
+                <tbody id="bldg-rooms-table"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">3D Floorplan / House View</div>
+            <div class="viewer-box">
+              <div class="viewer-hint"><span>Drag to turn • Scroll to zoom</span><button type="button" class="btn btn-sm" onclick="resetCameraView()">Reset View</button></div>
+              <canvas class="preview-canvas" id="canvas-buildings" width="540" height="360"></canvas>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 5: MODIFY & CUSTOM -->
+      <section class="page" id="page-modify">
+        <div class="page-head">
+          <div>
+            <h1>Modify Templates &amp; Custom Objects</h1>
+            <p>Change a complete house, car, or motorcycle by typing edits, or describe any everyday custom object from scratch.</p>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-title">Edit a Complete Model by Typing</div>
+            <select id="macro-select" class="input" style="margin-bottom:10px;" onchange="onSelectMacro()"></select>
+            <div id="macro-sliders" style="display:grid; grid-template-columns:repeat(2, 1fr); gap:8px; margin-bottom:10px;"></div>
+            <div style="display:flex; gap:8px;">
+              <input type="text" id="macro-chat-input" class="input" value="Make it 2-story with front and back door, gable roof, balcony" placeholder="Example: add balcony, change to coupe, 5 spokes..." />
+              <button type="button" class="btn btn-primary" onclick="runMacroMorph()">Apply Changes</button>
+            </div>
+            <div style="display:flex; gap:8px; margin-top:10px;">
+              <button type="button" class="btn btn-sm" onclick="buildSelectedMacro()">Rebuild Preset</button>
+            </div>
+
+            <hr style="border:none; border-top:1px solid var(--line); margin:16px 0;" />
+
+            <div class="panel-title">Custom Object Builder (Build Any Shape)</div>
+            <div style="display:flex; gap:8px;">
+              <input type="text" id="custom-obj-input" class="input" value="articulated studio desk lamp" placeholder="Example: desk lamp, workshop table, rocket..." />
+              <button type="button" class="btn btn-good" onclick="runCustomComposer()">Build in 3D</button>
+            </div>
+            <div class="pill-row" style="margin-top:8px;">
+              <button type="button" class="pill" onclick="quickCustom('articulated studio desk lamp')">💡 Desk Lamp</button>
+              <button type="button" class="pill" onclick="quickCustom('precision workshop table')">🪑 Workshop Table</button>
+              <button type="button" class="pill" onclick="quickCustom('aerospace rocket with conical nose and 4 stabilizer fins')">🚀 Booster Rocket</button>
+            </div>
+            <div class="alert" id="modify-status">Ready to customize a vehicle/building or build a custom object.</div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">3D Result Preview</div>
+            <div class="viewer-box">
+              <div class="viewer-hint"><span>Drag to turn • Scroll to zoom</span><button type="button" class="btn btn-sm" onclick="resetCameraView()">Reset View</button></div>
+              <canvas class="preview-canvas" id="canvas-modify" width="540" height="360"></canvas>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 6: STRENGTH & HEAT TEST -->
+      <section class="page" id="page-test">
+        <div class="page-head">
+          <div>
+            <h1>Strength, Heat &amp; Weight Check</h1>
+            <p>Check where a part feels heavy force or high heat, safely carve out excess weight, and display color results right inside Fusion 360.</p>
+          </div>
+          <span style="font-size:12.5px; color:var(--good);" id="test-engine-chip">Checking test tools...</span>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-title">Test Settings</div>
+            <div style="display:grid; grid-template-columns:repeat(2, 1fr); gap:10px; margin-bottom:12px;">
+              <div>
+                <label style="font-size:12px;color:var(--muted);">Which Model Kit</label>
+                <select id="test-kit-select" class="input">
+                  <option value="flanged_shaft_coupling">6-Bolt Flange Coupling</option>
+                  <option value="bearing_pillow_block">Bearing Pillow Block</option>
+                  <option value="skived_cpu_heatsink">CPU Heat Sink</option>
+                  <option value="robotic_arm_3dof">Robotic Arm</option>
+                  <option value="naca_wing_assembly">Airplane Wing</option>
+                </select>
+              </div>
+              <div>
+                <label style="font-size:12px;color:var(--muted);">Piece Index (1 = Flange / Plate)</label>
+                <input type="number" id="test-part-idx" class="input" value="1" min="0" max="10" />
+              </div>
+              <div>
+                <label style="font-size:12px;color:var(--muted);">Direction of Force</label>
+                <select id="test-load-case" class="input">
+                  <option value="cantilever_z">Side Bending</option>
+                  <option value="compression_z">Top-Down Push</option>
+                  <option value="tensile_x">Side Pull</option>
+                </select>
+              </div>
+              <div>
+                <label style="font-size:12px;color:var(--muted);">Force (N) / Heat (Watts)</label>
+                <input type="number" id="test-force-val" class="input" value="1200" min="10" max="50000" step="50" />
+              </div>
+            </div>
+
+            <div style="display:flex; flex-wrap:wrap; gap:8px;">
+              <button type="button" class="btn btn-primary" onclick="runStrengthOrHeat('structural')">🔥 Run Strength Test</button>
+              <button type="button" class="btn" onclick="runStrengthOrHeat('thermal')">🌡️ Run Heat Test</button>
+              <button type="button" class="btn btn-good" onclick="runMakeLighter()">🪶 Make Part Lighter (-25%)</button>
+              <button type="button" class="btn" onclick="runStudioPhoto()">🎬 Create 360° Photo GIF</button>
+            </div>
+            <div class="alert" id="test-status-box">Pick a kit above and click Strength Test, Heat Test, or Make Part Lighter.</div>
+
+            <div class="panel-subtle" style="margin-top:12px; text-align:center;">
+              <div class="panel-title">360° Studio Preview</div>
+              <img id="test-gif-img" alt="360 Turnaround Preview" style="max-width:100%; max-height:190px; border-radius:8px; display:none; margin:0 auto;" />
+              <div id="test-gif-empty" style="font-size:12px; color:var(--muted); padding:24px 0;">Click Create 360° Photo GIF to preview turnaround frames.</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">Color Map Result (Also Sent to Fusion 360)</div>
+            <div class="viewer-box">
+              <div class="viewer-hint"><span>Blue = Low Stress/Cool • Red = High Stress/Hot</span><button type="button" class="btn btn-sm" onclick="resetCameraView()">Reset View</button></div>
+              <canvas class="preview-canvas" id="canvas-test" width="540" height="360"></canvas>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 7: DOWNLOADS & CUTTING -->
+      <section class="page" id="page-export">
+        <div class="page-head">
+          <div>
+            <h1>Downloads, Print &amp; Cutting Files</h1>
+            <p>Generate printable 2D drawings, 3D printer files, and machine cutting paths, or run our 214-part reliability audit.</p>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-title">Download Complete Manufacturing Pack</div>
+            <p style="font-size:13px; color:var(--muted); margin-bottom:12px;">
+              Exports 3D CAD (.STEP), 3D Printer meshes (.STL &amp; .3MF), Machine Cutting code (.NC), 3D Printer G-code (.GCODE), and a printable 2D blueprint (.PDF) in one ZIP folder — plus overlays the cutting paths inside Fusion 360.
+            </p>
+            <button type="button" class="btn btn-primary" id="btn-export-pack" onclick="buildDownloadPack()">📦 Create &amp; Download Full Pack</button>
+            <div class="alert" id="export-status-box">Ready to package your current model (defaults to 6-Bolt Flange Coupling if none built yet).</div>
+            <div id="export-links" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:12px;"></div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">Full Reliability Audit (214 Automated Checks)</div>
+            <p style="font-size:13px; color:var(--muted); margin-bottom:12px;">
+              Tests 204 valid designs and 10 intentionally broken inputs across every engine to verify zero overlaps and 100% mistake catching (~70 seconds).
+            </p>
+            <button type="button" class="btn" id="btn-run-audit" onclick="runQualityAudit()">📊 Run 214-Part Quality Audit</button>
+            <div class="alert" id="audit-status-box">Click to run full verification benchmark and generate technical documents.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGE 8: FUSION 360 LINK & TROUBLESHOOTING -->
+      <section class="page" id="page-fusion">
+        <div class="page-head">
+          <div>
+            <h1>Fusion 360 Connection &amp; Viewport Controls</h1>
+            <p>Open Autodesk Fusion 360 directly from here, push designs on demand, and control live Fusion view effects.</p>
+          </div>
+          <button type="button" class="btn btn-sm" onclick="refreshFusionDiagnostics()">Refresh Status</button>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-title">Connection Controls</div>
+            <div class="alert" id="fusion-diag-box">Checking Autodesk Fusion 360 status...</div>
+            <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:12px;">
+              <button type="button" class="btn btn-primary" onclick="openFusionFromUI()">🚀 Open Fusion 360 Now</button>
+              <button type="button" class="btn btn-good" onclick="syncLatestToFusion()">📤 Send Current Model to Fusion</button>
+            </div>
+            <label style="display:flex; align-items:center; gap:8px; margin-top:14px; font-size:13px; cursor:pointer;">
+              <input type="checkbox" id="chk-auto-send" checked /> Automatically send every new change to Fusion 360
+            </label>
+
+            <div class="panel-title" style="margin-top:18px;">Live Effects Inside Fusion 360</div>
+            <div class="pill-row">
+              <button type="button" class="btn btn-sm" onclick="runFusionAction('play_kinematics', {steps: 24, sweep_deg: 360})">▶ Animate Moving Parts</button>
+              <button type="button" class="btn btn-sm" onclick="runFusionAction('turntable_orbit', {steps: 24})">🔄 Spin 360° Orbit</button>
+              <button type="button" class="btn btn-sm" onclick="runFusionAction('section_cut', {})">✂️ Slice Open (Cutaway)</button>
+              <button type="button" class="btn btn-sm" onclick="runFusionAction('dock_sidebar', {})">📌 Re-Dock Fusion Widget</button>
+              <button type="button" class="btn btn-sm" onclick="runFusionAction('clear_overlays', {})">🧹 Clear Colors &amp; Slices</button>
+            </div>
+            <div class="alert" id="fusion-action-box">Click any control above while a model is open in Fusion 360.</div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">Widget Setup Checklist (Only Needed Once)</div>
+            <ol style="padding-left:18px; font-size:13px; color:var(--muted); line-height:1.8;">
+              <li>Open Autodesk Fusion 360 -> <strong>Utilities</strong> -> press <strong>Shift + S</strong> (Scripts &amp; Add-Ins).</li>
+              <li>Under <strong>Add-Ins</strong> (or Scripts), check that <strong>FusionAIAssistant</strong> is enabled with <strong>Run on Startup</strong> checked.</li>
+              <li>Plugin folder on this PC:<br><code id="fusion-plugin-path" style="color:#a5b4fc; font-size:11.5px; word-break:break-all;">Loading...</code></li>
+            </ol>
+            <div class="panel-title" style="margin-top:14px;">Recent Fusion Widget Log</div>
+            <pre id="fusion-log-box" style="background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px; font-family:var(--font-mono); font-size:11px; color:var(--muted); max-height:180px; overflow:auto;">No log lines yet.</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- BOTTOM STATUS BAR -->
+  <footer class="statusbar">
+    <span>Studio: <strong style="color:var(--good);">Ready</strong></span>
+    <span>AI Helper: <strong id="sb-ollama">Checking...</strong></span>
+    <span>Fusion 360: <strong id="sb-fusion">Checking...</strong></span>
+    <span>Current Design: <strong id="sb-model">None</strong></span>
+    <span style="margin-left:auto;">Clean Multi-Page Showcase Mode</span>
+  </footer>
+
+  <!-- ================================================================
+       DEDICATED COMPACT WIDGET INSIDE AUTODESK FUSION 360 (?ui=fusion)
+       ================================================================ -->
+  <div id="fusion-widget-shell">
+    <div class="fw-head">
+      <div style="display:flex; align-items:center; gap:8px;">
+        <span class="dot on" id="fw-dot-app"></span>
+        <strong style="font-size:13px;">SynthaCAD Widget</strong>
+        <span style="font-size:10px; color:var(--muted);" id="fw-conn-label">Ready</span>
+      </div>
+      <button type="button" class="btn btn-sm" onclick="window.open('http://127.0.0.1:8000', '_blank')">Full Website ↗</button>
+    </div>
+
+    <div class="fw-tabs">
+      <button type="button" class="fw-tab active" onclick="switchWidgetTab('type', this)">Type Idea</button>
+      <button type="button" class="fw-tab" onclick="switchWidgetTab('kits', this)">Ready Kits</button>
+      <button type="button" class="fw-tab" onclick="switchWidgetTab('effects', this)">Fusion View</button>
+    </div>
+
+    <div class="fw-body">
+      <!-- Sync banner inside Fusion widget -->
+      <div class="alert good" id="fw-sync-card" style="margin:0; display:none;">
+        <div style="font-size:12px;">Latest Model: <strong id="fw-latest-name">-</strong></div>
+      </div>
+
+      <!-- TAB 1: TYPE IDEA -->
+      <div class="fw-pane active" id="fw-pane-type">
+        <textarea id="fw-prompt" class="input" rows="3" placeholder="Type anything: Mars rover, 2-floor house, airplane wing, desk lamp..."></textarea>
+        <div style="display:flex; gap:6px;">
+          <button type="button" class="btn btn-primary" style="flex:1;" id="fw-btn-build" onclick="widgetBuildPrompt()">Create in Fusion</button>
+          <button type="button" class="btn" onclick="widgetAutoFix()">Auto-Fix</button>
+        </div>
+        <div class="panel-title" style="margin:2px 0 0;">One-Click Examples</div>
+        <div class="pill-row">
+          <button type="button" class="pill" onclick="widgetQuick('Coupled 6-bolt shaft flange coupling')">Flange</button>
+          <button type="button" class="pill" onclick="widgetQuick('6-wheel Mars planetary rover with camera mast')">Rover</button>
+          <button type="button" class="pill" onclick="widgetQuick('TEFC 3-phase electric induction motor')">Motor</button>
+          <button type="button" class="pill" onclick="widgetQuick('2-floor 1800 sq ft house with 3 bedrooms, 2 bathrooms, balcony')">2-Floor House</button>
+          <button type="button" class="pill" onclick="widgetQuick('Fixed-wing UAV aircraft NACA 2412')">Aircraft</button>
+          <button type="button" class="pill" onclick="widgetQuick('Aerodynamic rocket with 4 stabilizer fins')">Rocket</button>
+          <button type="button" class="pill" onclick="widgetQuick('articulated studio desk lamp')">Desk Lamp</button>
+        </div>
+        <div class="alert" id="fw-type-status">Type an idea or tap a chip above to create directly in Fusion 360.</div>
+      </div>
+
+      <!-- TAB 2: READY KITS -->
+      <div class="fw-pane" id="fw-pane-kits">
+        <select id="fw-kit-select" class="input" onchange="widgetSelectKit()"></select>
+        <div id="fw-kit-sliders" style="display:flex; flex-direction:column; gap:8px;"></div>
+        <div style="display:flex; gap:6px;">
+          <button type="button" class="btn btn-primary" style="flex:1;" id="fw-btn-kit-build" onclick="widgetBuildKit()">Build Kit in Fusion</button>
+          <button type="button" class="btn btn-sm" id="fw-btn-civil-flip" style="display:none;" onclick="flipCivilLayout()">Flat / Stack</button>
+        </div>
+        <div class="alert" id="fw-kit-status">Select a kit, tune sliders, and build straight into Fusion.</div>
+      </div>
+
+      <!-- TAB 3: LIVE VIEWPORT EFFECTS -->
+      <div class="fw-pane" id="fw-pane-effects">
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+          <button type="button" class="btn btn-primary" onclick="runFusionAction('play_kinematics', {steps: 24, sweep_deg: 360})">▶ Animate Parts</button>
+          <button type="button" class="btn" onclick="runFusionAction('turntable_orbit', {steps: 24})">🔄 Spin 360°</button>
+          <button type="button" class="btn" onclick="runFusionAction('section_cut', {})">✂️ Slice Open</button>
+          <button type="button" class="btn" onclick="runFusionAction('clear_overlays', {})">🧹 Clear Effects</button>
+          <button type="button" class="btn" onclick="widgetEffect('fea_stress')">🔥 Stress Colors</button>
+          <button type="button" class="btn" onclick="widgetEffect('fea_heat')">🌡️ Heat Colors</button>
+          <button type="button" class="btn" onclick="widgetEffect('lighter')">🪶 Make Lighter</button>
+          <button type="button" class="btn" onclick="widgetEffect('cam')">🛠️ Cutting Paths</button>
+        </div>
+        <div class="alert" id="fw-effect-status">Run motion, cutaways, or stress/heat colors right in Fusion 360.</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    if (new URLSearchParams(window.location.search).get('ui') === 'fusion') {
+      document.body.classList.add('fusion-sidebar');
+    }
+  </script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

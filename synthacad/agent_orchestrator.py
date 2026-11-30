@@ -35,8 +35,8 @@ def classify_design_intent(prompt: str, domain_hint: str = "auto") -> Dict[str, 
     if hint == "civil" or any(k in p for k in civil_room_kw):
         return {"route": "civil_floorplan", "target_id": "civil_floorplan", "drivers": parse_civil_prompt(prompt)}
 
-    # Aeronautical & Aerospace (physics-coupled)
-    if any(k in p for k in ["uav", "airplane", "aircraft", "fixed wing", "fixed-wing", "glider", "plane"]):
+    # Aeronautical & Aerospace (physics-coupled) — check Rover before word-boundary 'plane' too
+    if any(k in p for k in ["uav", "airplane", "aircraft", "fixed wing", "fixed-wing", "glider"]) or re.search(r"\bplane\b", p):
         drivers_uav: Dict[str, Any] = {}
         m_naca = re.search(r"naca\s*(\d{4})", p)
         m_spd = re.search(r"(\d+(?:\.\d+)?)\s*(?:m/s|ms)\b", p)
@@ -88,7 +88,9 @@ def classify_design_intent(prompt: str, domain_hint: str = "auto") -> Dict[str, 
             drivers_rov["has_mast"] = False
         return {"route": "catalog", "target_id": "planetary_rover", "drivers": drivers_rov}
 
-    if any(k in p for k in ["motor", "bldc", "stepper", "servo", "stator"]):
+    if (
+        any(k in p for k in ["bldc", "stepper", "servo", "stator"]) or re.search(r"\bmotor\b", p)
+    ) and not any(b in p for b in ["motorcycle", "motorbike", "bike", "sport moto"]):
         drivers_mot: Dict[str, Any] = {}
         m_fd = re.search(r"(\d+(?:\.\d+)?)\s*mm\s*(?:frame|od|diameter)", p)
         m_sd = re.search(r"(\d+(?:\.\d+)?)\s*mm\s*shaft", p)

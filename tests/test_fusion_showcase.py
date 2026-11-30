@@ -122,3 +122,88 @@ def test_fusion_sidebar_hud_and_tcp_overlay_dispatch(monkeypatch):
     assert actions == ["play_kinematics", "overlay_fea_heatmap", "overlay_cam_toolpath"]
     assert len(captured[1]["heatmap_mesh"]["vertices"]) > 50
     assert len(captured[2]["cut_points_mm"]) >= 10
+
+
+def test_multipage_static_assets_and_fusion_setup_info():
+    r_home = client.get("/")
+    assert r_home.status_code == 200
+    for marker in ['id="page-home"', 'id="page-kits"', 'id="page-fusion"', '/static/app.js', '/static/styles.css']:
+        assert marker in r_home.text
+
+    assert client.get("/static/styles.css").status_code == 200
+    assert client.get("/static/app.js").status_code == 200
+
+    r_info = client.get("/api/fusion/setup-info")
+    assert r_info.status_code == 200
+    info = r_info.json()
+    for key in ["state", "connected", "launcher_path", "plugin_folder", "friendly_message"]:
+        assert key in info
+
+
+def test_studio_latest_sync_and_safe_file_download(monkeypatch, tmp_path):
+    # 1. Build without active Fusion socket -> queued in LATEST_STUDIO_STATE
+    r_build = client.post(
+        "/api/assembly/build",
+        json={"assembly_id": "flanged_shaft_coupling", "send_socket": False, "include_preview_mesh": False},
+    )
+    assert r_build.status_code == 200 and r_build.json()["success"] is True
+
+    r_latest = client.get("/api/studio/latest")
+    assert r_latest.status_code == 200
+    st = r_latest.json()
+    assert st["has_model"] is True
+    assert st["pending_fusion_sync"] is True
+    assert st["assembly_id"] == "flanged_shaft_coupling"
+
+    # 2. Sync queued model over ephemeral TCP listener
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(4)
+    stop_srv = threading.Event()
+    received = []
+
+    def _serve():
+        srv.settimeout(0.3)
+        while not stop_srv.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                chunks = []
+                while True:
+                    c = conn.recv(65536)
+                    if not c:
+                        break
+                    chunks.append(c)
+                    if b"\n" in c:
+                        break
+                if chunks:
+                    received.append(json.loads(b"".join(chunks).decode("utf-8").strip()))
+                    conn.sendall(b'{"status":"SYNCED_OK"}\n')
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+    real_tx = synth_app.transmit_json_to_fusion_socket
+    monkeypatch.setattr(synth_app, "transmit_json_to_fusion_socket", lambda payload, host="127.0.0.1", port=port, timeout=3.0: real_tx(payload, host="127.0.0.1", port=port, timeout=timeout))
+
+    try:
+        r_sync = client.post("/api/fusion/sync-latest")
+        assert r_sync.status_code == 200 and r_sync.json()["success"] is True
+        assert client.get("/api/studio/latest").json()["pending_fusion_sync"] is False
+        assert len(received) == 1 and received[0]["assembly_id"] == "flanged_shaft_coupling"
+    finally:
+        stop_srv.set()
+        t.join(timeout=3.0)
+        srv.close()
+
+    # 3. Verify download containment rejects files outside exports/ and docs/
+    r_bad = client.get("/api/files/download", params={"path": str(REPO_DIR / "app.py")})
+    assert r_bad.status_code == 404
+
+    step_file = r_build.json()["ocp_validation"]["assembly_step_path"]
+    r_ok = client.get("/api/files/download", params={"path": step_file})
+    assert r_ok.status_code == 200 and len(r_ok.content) > 100
